@@ -45,7 +45,8 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdOutputStreamNoFinalizer_free
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdOutputStreamNoFinalizer_resetCStream
   (JNIEnv *env, jclass obj, jlong stream) {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdOutputStreamNoFinalizer");
     src_pos_id = (*env)->GetFieldID(env, clazz, "srcPos", "J");
     dst_pos_id = (*env)->GetFieldID(env, clazz, "dstPos", "J");
     return ZSTD_CCtx_reset((ZSTD_CStream *)(intptr_t) stream, ZSTD_reset_session_only);

@@ -122,6 +122,17 @@ public class ZstdInputStream extends FilterInputStream {
         return inner.markSupported();
     }
 
+    /** Does nothing: {@link #reset()} is not supported. */
+    @Override
+    public void mark(int readLimit) {
+    }
+
+    /** Always fails. It must not reach the wrapped stream, which would silently go back in the compressed data. */
+    @Override
+    public void reset() throws IOException {
+        throw new IOException("mark/reset not supported");
+    }
+
     /**
      * Reset the decompression stream to read from a new {@link InputStream}.
      *

@@ -4,6 +4,7 @@ abstract class SharedDictBase extends AutoCloseBase {
 
     @Override
     protected void finalize() {
-        close();
+        // Whatever uses it can be finalized after it, and a finalizer runs only once.
+        closeWhenUnused();
     }
 }

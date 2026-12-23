@@ -17,49 +17,37 @@ public class ZstdDecompressCtx implements Closeable {
     }
 
     private long nativePtr = 0;
-
-    /* The same ZSTD_DCtx as `nativePtr`, in the shape a downcall takes. Both are kept:
-     * setMagicless goes through Zstd.setDecompressionMagicless, which takes the pointer
-     * as a long. `nativePtr` stays the closed flag, as in the JNI implementation. */
-    @NotNull
-    private MemorySegment dctx = MemorySegment.NULL;
-
     // Note: keeps a reference to the dictionary so it's not garbage collected
     @Nullable
     private ZstdDictDecompress decompression_dict = null;
 
-    /* The streaming call stores the new destination and source buffer positions here,
-     * and updateStreamPositions applies them after a successful call - as
-     * in ZstdCompressCtx, in place of the JNI implementation's packed-long result. */
-    private int streamDstPosition = 0;
-    private int streamSrcPosition = 0;
-
-    /* libzstd's size_t* out-params for that call. Built on first use: the one-shot
-     * entry points need no position slots, and every Zstd.decompress* static builds a
-     * context, uses one of them and closes it. */
+    /* For the streaming methods, made at their first call: most contexts never use them. */
     @Nullable
     private ZstdBinding.SizeTRef dstPos = null;
 
     @Nullable
     private ZstdBinding.SizeTRef srcPos = null;
 
+    private static long init() {
+        return ZstdBinding.createDCtx().address();
+    }
+
+    private static void free(long nativePtr) {
+        ZstdBinding.freeDCtx(MemorySegment.ofAddress(nativePtr));
+    }
+
     /**
      * Create a context for faster compress operations
      * One such context is required for each thread - put this in a ThreadLocal.
      */
     public ZstdDecompressCtx() {
-        dctx = ZstdBinding.createDCtx();
-        nativePtr = dctx.address();
-        if (0 == nativePtr) {
-            throw new IllegalStateException("ZSTD_createDeCompressCtx failed");
-        }
+        nativePtr = Objects.requireCreated(init(), "ZSTD_createDCtx");
     }
 
     @Override
     public synchronized void close() {
         if (nativePtr != 0) {
-            ZstdBinding.freeDCtx(dctx);
-            dctx = MemorySegment.NULL;
+            free(nativePtr);
             nativePtr = 0;
         }
         if (decompression_dict != null) {
@@ -75,14 +63,16 @@ public class ZstdDecompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdDecompressCtx setMagicless(boolean magiclessFlag) {
         ensureOpen();
-        Zstd.setDecompressionMagicless(nativePtr, magiclessFlag);
+        ZstdException.check(Zstd.setDecompressionMagicless(nativePtr, magiclessFlag));
         return this;
     }
 
     /**
-     * Set the maximum window size the decompressor accepts, as a power of 2.
-     * Frames that need a larger window are rejected instead of decoded, which
-     * bounds the memory a frame header can make the decompressor allocate.
+     * Set the maximum window size the decompressor accepts, as a power of 2, which
+     * bounds the memory that a frame header can make it allocate. So it rejects a frame
+     * with a larger window only if it needs memory for the window: for the streaming methods,
+     * unless one call has all of the frame and room for all of its content.
+     * The other methods decompress directly into the destination, whatever the window is.
      * Cleared by {@link #reset()}.
      *
      * @param windowLogMax Maximum window size, expressed as power of 2,
@@ -91,10 +81,7 @@ public class ZstdDecompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdDecompressCtx setLongMax(int windowLogMax) {
         ensureOpen();
-        long result = Zstd.setDecompressionLongMax(nativePtr, windowLogMax);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setDecompressionLongMax(nativePtr, windowLogMax));
         return this;
     }
 
@@ -109,7 +96,7 @@ public class ZstdDecompressCtx implements Closeable {
         if (dict != null) {
             dict.acquireSharedLock();
         }
-        long result = loadDDictFast0(dict);
+        long result = loadDDictFast0(nativePtr, dict);
         if (Zstd.isError(result)) {
             if (dict != null) {
                 dict.releaseSharedLock();
@@ -124,18 +111,11 @@ public class ZstdDecompressCtx implements Closeable {
         return this;
     }
 
-    /* nativePtr() replaces the C's GetLongField on the dict; a closed one is null and
-     * is rejected here rather than reaching libzstd, as in the C. */
-    private long loadDDictFast0(@Nullable ZstdDictDecompress dict) {
-        if (dict == null) {
-            // remove dictionary
-            return ZstdBinding.refDDict(dctx, MemorySegment.NULL);
+    private static long loadDDictFast0(long nativePtr, @Nullable ZstdDictDecompress dict) {
+        if (dict == null) { // remove dictionary
+            return ZstdBinding.refDDict(MemorySegment.ofAddress(nativePtr), MemorySegment.NULL);
         }
-        long ddict = dict.nativePtr();
-        if (ddict == 0) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        return ZstdBinding.refDDict(dctx, MemorySegment.ofAddress(ddict));
+        return Zstd.loadFastDictDecompress(nativePtr, dict);
     }
 
     /**
@@ -158,10 +138,8 @@ public class ZstdDecompressCtx implements Closeable {
     public synchronized ZstdDecompressCtx loadDict(byte @Nullable [] dict, @NotNull ZstdDictContentType type) {
         java.util.Objects.requireNonNull(type, "type");
         ensureOpen();
-        long result = loadDDict0(dict, type.value());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        long result = loadDDict0(nativePtr, dict, type.value());
+        ZstdException.check(result);
         if (decompression_dict != null) {
             decompression_dict.releaseSharedLock();
             decompression_dict = null;
@@ -169,16 +147,7 @@ public class ZstdDecompressCtx implements Closeable {
         return this;
     }
 
-    /* Replaces jni_fast_zstd.c:691-705. The critical downcall passes the heap array
-     * directly to libzstd, which copies it and retains no pointer. JNI could return a
-     * memory-allocation error when acquiring the array; MemorySegment.ofArray cannot fail. */
-    private long loadDDict0(byte @Nullable [] dict, int dictContentType) {
-        if (dict == null) {
-            // remove dictionary
-            return ZstdBinding.loadDDictionary(dctx, MemorySegment.NULL, 0);
-        }
-        return ZstdBinding.loadDDictionaryAdvanced(dctx, MemorySegment.ofArray(dict), dict.length, dictContentType);
-    }
+    private static native long loadDDict0(long nativePtr, byte @Nullable [] dict, int dictContentType);
 
     /**
      * Clear all state and parameters from the decompression context. This leaves the object in a
@@ -186,14 +155,16 @@ public class ZstdDecompressCtx implements Closeable {
      */
     public synchronized void reset() {
         ensureOpen();
-        long result = ZstdBinding.resetDCtx(dctx, ZstdBinding.ZSTD_RESET_SESSION_AND_PARAMETERS);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        long result = reset0(nativePtr);
+        ZstdException.check(result);
         if (decompression_dict != null) {
             decompression_dict.releaseSharedLock();
             decompression_dict = null;
         }
+    }
+
+    private static long reset0(long nativePtr) {
+        return ZstdBinding.resetDCtx(MemorySegment.ofAddress(nativePtr), ZstdBinding.ZSTD_RESET_SESSION_AND_PARAMETERS);
     }
 
     private void ensureOpen() {
@@ -217,30 +188,55 @@ public class ZstdDecompressCtx implements Closeable {
         if (dst.isReadOnly()) {
             throw new IllegalArgumentException("dst must be writable");
         }
-        if (!dst.isDirect() && !dst.hasArray()) {
-            throw new IllegalArgumentException("dst must be a direct or array-backed buffer");
-        }
         if (!src.isDirect() && !src.hasArray()) {
             throw new IllegalArgumentException("src must be a direct or array-backed buffer");
         }
 
         final long result;
-        if (dst.isDirect()) {
+        if (!(dst.isDirect() && src.isDirect()) && ZstdBinding.isShort(dst.remaining(), src.remaining())) {
+            result = decompressShortStream(dst, src);
+        } else if (dst.isDirect()) {
             if (src.isDirect()) {
-                result = decompressDirectByteBufferStream0(dst, dst.position(), dst.limit(), src,
+                result = decompressDirectByteBufferStream0(nativePtr, dst, dst.position(), dst.limit(), src,
                         src.position(), src.limit());
             } else {
-                result = decompressByteArrayToDirectByteBufferStream0(dst, dst.position(), dst.limit(),
+                result = decompressByteArrayToDirectByteBufferStream0(nativePtr, dst, dst.position(), dst.limit(),
                         src.array(), src.arrayOffset(), src.position(), src.limit());
             }
         } else if (src.isDirect()) {
-            result = decompressDirectByteBufferToByteArrayStream0(dst.array(), dst.arrayOffset(),
+            result = decompressDirectByteBufferToByteArrayStream0(nativePtr, dst.array(), dst.arrayOffset(),
                     dst.position(), dst.limit(), src, src.position(), src.limit());
         } else {
-            result = decompressByteArrayStream0(dst.array(), dst.arrayOffset(), dst.position(), dst.limit(),
-                    src.array(), src.arrayOffset(), src.position(), src.limit());
+            result = decompressByteArrayStream0(nativePtr, dst.array(), dst.arrayOffset(), dst.position(),
+                    dst.limit(), src.array(), src.arrayOffset(), src.position(), src.limit());
         }
         return updateStreamPositions(result, dst, src);
+    }
+
+    private static native long decompressByteArrayToDirectByteBufferStream0(long nativePtr, @NotNull ByteBuffer dst,
+            int dstOffset, int dstSize, byte @NotNull [] src, int srcArrayOffset, int srcOffset, int srcSize);
+
+    private static native long decompressDirectByteBufferToByteArrayStream0(long nativePtr, byte @NotNull [] dst,
+            int dstArrayOffset, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize);
+
+    private static native long decompressByteArrayStream0(long nativePtr, byte @NotNull [] dst, int dstArrayOffset,
+            int dstOffset, int dstSize,
+            byte @NotNull [] src, int srcArrayOffset, int srcOffset, int srcSize);
+
+    private long decompressShortStream(@NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
+        setStreamPositions(0, 0);
+        long result = ZstdBinding.decompressStreamCritical(MemorySegment.ofAddress(nativePtr),
+                MemorySegment.ofBuffer(dst), dst.remaining(), dstPos, MemorySegment.ofBuffer(src), src.remaining(), srcPos);
+        return ZstdBinding.packStreamResult(result, dst.position() + dstPos.get(), src.position() + srcPos.get());
+    }
+
+    private void setStreamPositions(int dstOffset, int srcOffset) {
+        if (dstPos == null) {
+            dstPos = ZstdBinding.SizeTRef.offHeap();
+            srcPos = ZstdBinding.SizeTRef.offHeap();
+        }
+        dstPos.set(dstOffset);
+        srcPos.set(srcOffset);
     }
 
     /**
@@ -253,143 +249,41 @@ public class ZstdDecompressCtx implements Closeable {
      */
     public synchronized boolean decompressDirectByteBufferStream(@NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
         ensureOpen();
-        long result = decompressDirectByteBufferStream0(dst, dst.position(), dst.limit(), src, src.position(), src.limit());
+        if (dst.isReadOnly()) {
+            throw new IllegalArgumentException("dst must be writable");
+        }
+        long result = decompressDirectByteBufferStream0(nativePtr, dst, dst.position(), dst.limit(), src, src.position(), src.limit());
         return updateStreamPositions(result, dst, src);
     }
 
-    private boolean updateStreamPositions(long result, @NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
-        if (ZstdBinding.isError(result)) {
-            /* Decode libzstd's result before masking: its low byte alone is not the
-             * error code. Keep the JNI implementation's mask and negation so the
-             * exception receives the same negative code. */
-            long code = -(Zstd.getErrorCode(result) & 0xFF);
+    private static boolean updateStreamPositions(long result, @NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
+        if ((result & 0x80000000L) != 0) {
+            long code = -(result & 0xFF);
             throw new ZstdException(code, Zstd.getErrorName(code));
         }
-        src.position(streamSrcPosition);
-        dst.position(streamDstPosition);
-        return result == 0;
+        src.position((int) (result & 0x7FFFFFFF));
+        dst.position((int) (result >>> 32) & 0x7FFFFFFF);
+        return (result >>> 63) == 1;
     }
 
-    /* Cover the buffer's full capacity so buffer positions can be used as offsets.
-     * Clear a duplicate to leave the caller's position and limit unchanged. */
-    private static @NotNull MemorySegment directSegment(@NotNull ByteBuffer buffer) {
-        return MemorySegment.ofBuffer(buffer.duplicate().clear());
-    }
-
-    /* Match JNI's GetDirectBufferCapacity: return -1 for heap buffers. The public
-     * caller does not check isDirect(), so a heap buffer does reach the size checks
-     * below, and this is what makes them reject it, as in the C. */
-    private static int directCapacity(@NotNull ByteBuffer buffer) {
-        return buffer.isDirect() ? buffer.capacity() : -1;
-    }
-
-    /* jni_fast_zstd.c validate_compress_stream_bounds, which the heap-buffer stream
-     * variants share with ZstdCompressCtx. The `size` arguments are absolute end offsets. */
-    private static long validateStreamBounds(int dstOffset, int dstSize, int srcOffset, int srcSize) {
-        if (0 > dstOffset || dstOffset > dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset || srcOffset > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        return 0;
-    }
-
-    /* jni_fast_zstd.c is_valid_array_stream_buffer. */
-    private static boolean isValidArrayStreamBuffer(byte @NotNull [] buffer, int arrayOffset, int size) {
-        if (0 > arrayOffset || 0 > size) return false;
-        int capacity = buffer.length;
-        return arrayOffset <= capacity && size <= capacity - arrayOffset;
-    }
-
-    /* Replaces jni_fast_zstd.c decompress_buffer_stream.
-     * Heap segments cover the whole backing array. Add each buffer's array offset
-     * (shift) before the native call, then subtract it from the returned positions.
-     * Direct buffers use shift 0. dstSize and srcSize are end offsets, not byte counts.
-     *
-     * Callers must validate heap-buffer ranges with isValidArrayStreamBuffer first.
-     * This keeps shift + size within the array and prevents integer overflow,
-     * which could otherwise pass a huge size_t value to libzstd. */
-    private long decompressBufferStream(@NotNull MemorySegment dst, int dstShift, int dstOffset, int dstSize,
-                                        @NotNull MemorySegment src, int srcShift, int srcOffset, int srcSize) {
-        ZstdBinding.SizeTRef dstPos = this.dstPos;
-        if (dstPos == null) {
-            dstPos = ZstdBinding.newSizeTRef();
-            this.dstPos = dstPos;
+    /**
+     * 4 pieces of information are packed into the return value of this method, which must be
+     * treated as an unsigned long. The highest bit is set if all data has been flushed from
+     * internal buffers. The next 31 bits are the new position of the destination buffer. The next
+     * bit is set if an error occurred. If an error occurred, the lowest 31 bits encode a zstd error
+     * code. Otherwise, the lowest 31 bits are the new position of the source buffer.
+     */
+    private long decompressDirectByteBufferStream0(long nativePtr, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
+        if (!dst.isDirect()) {
+            return ZstdBinding.packStreamError(ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL);
         }
-        ZstdBinding.SizeTRef srcPos = this.srcPos;
-        if (srcPos == null) {
-            srcPos = ZstdBinding.newSizeTRef();
-            this.srcPos = srcPos;
+        if (!src.isDirect()) {
+            return ZstdBinding.packStreamError(ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG);
         }
-
-        dstPos.set(dstShift + dstOffset);
-        srcPos.set(srcShift + srcOffset);
-        long result = ZstdBinding.decompressStream(
-                dctx,
-                dst, dstShift + dstSize, dstPos.segment,
-                src, srcShift + srcSize, srcPos.segment);
-        streamDstPosition = (int) dstPos.get() - dstShift;
-        streamSrcPosition = (int) srcPos.get() - srcShift;
-        return result;
-    }
-
-    /* Replaces jni_fast_zstd.c decompress_direct_buffer_stream. The NULL dst / src
-     * guards are dropped - the public callers have already dereferenced both - and so
-     * are the GetDirectBufferAddress guards: directCapacity already rejects heap
-     * buffers. A zero-capacity direct buffer at address 0 is the one difference: JNI
-     * returned memory_allocation, here libzstd gets NULL with size 0, which it accepts. */
-    private long decompressDirectByteBufferStream0(@NotNull ByteBuffer dst, int dstOffset, int dstSize,
-            @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        if (0 > dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (0 > dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        if (dstSize > directCapacity(dst)) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (srcSize > directCapacity(src)) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        return decompressBufferStream(directSegment(dst), 0, dstOffset, dstSize,
-                                      directSegment(src), 0, srcOffset, srcSize);
-    }
-
-    /* jni_fast_zstd.c decompress_byte_array_to_direct_buffer_stream. */
-    private long decompressByteArrayToDirectByteBufferStream0(@NotNull ByteBuffer dst, int dstOffset, int dstSize,
-            byte @NotNull [] src, int srcArrayOffset, int srcOffset, int srcSize) {
-        long result = validateStreamBounds(dstOffset, dstSize, srcOffset, srcSize);
-        if (ZstdBinding.isError(result)) return result;
-
-        if (dstSize > directCapacity(dst)) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (!isValidArrayStreamBuffer(src, srcArrayOffset, srcSize)) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        return decompressBufferStream(directSegment(dst), 0, dstOffset, dstSize,
-                                      MemorySegment.ofArray(src), srcArrayOffset, srcOffset, srcSize);
-    }
-
-    /* Replaces jni_fast_zstd.c decompress_direct_buffer_to_byte_array_stream. As in
-     * ZstdCompressCtx, the critical downcall writes straight into the caller's array,
-     * so no copy-back step is needed. */
-    private long decompressDirectByteBufferToByteArrayStream0(byte @NotNull [] dst, int dstArrayOffset,
-            int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        long result = validateStreamBounds(dstOffset, dstSize, srcOffset, srcSize);
-        if (ZstdBinding.isError(result)) return result;
-
-        if (!isValidArrayStreamBuffer(dst, dstArrayOffset, dstSize)) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (srcSize > directCapacity(src)) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        return decompressBufferStream(MemorySegment.ofArray(dst), dstArrayOffset, dstOffset, dstSize,
-                                      directSegment(src), 0, srcOffset, srcSize);
-    }
-
-    /* Replaces jni_fast_zstd.c decompress_byte_array_stream. The critical downcall
-     * uses both arrays in place, like JNI's nested critical regions. If src and dst
-     * overlap in one array, writes can affect unread input. */
-    private long decompressByteArrayStream0(byte @NotNull [] dst, int dstArrayOffset, int dstOffset, int dstSize,
-            byte @NotNull [] src, int srcArrayOffset, int srcOffset, int srcSize) {
-        long result = validateStreamBounds(dstOffset, dstSize, srcOffset, srcSize);
-        if (ZstdBinding.isError(result)) return result;
-
-        if (!isValidArrayStreamBuffer(dst, dstArrayOffset, dstSize)) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (!isValidArrayStreamBuffer(src, srcArrayOffset, srcSize)) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        return decompressBufferStream(MemorySegment.ofArray(dst), dstArrayOffset, dstOffset, dstSize,
-                                      MemorySegment.ofArray(src), srcArrayOffset, srcOffset, srcSize);
+        setStreamPositions(dstOffset, srcOffset);
+        long result = ZstdBinding.decompressStream(MemorySegment.ofAddress(nativePtr),
+                ZstdBinding.whole(dst), dstSize, dstPos, ZstdBinding.whole(src), srcSize, srcPos);
+        return ZstdBinding.packStreamResult(result, dstPos.get(), srcPos.get());
     }
 
     /**
@@ -415,37 +309,22 @@ public class ZstdDecompressCtx implements Closeable {
         if (!dstBuff.isDirect()) {
             throw new IllegalArgumentException("dstBuff must be a direct buffer");
         }
+        if (dstBuff.isReadOnly()) {
+            throw new IllegalArgumentException("dstBuff must be writable");
+        }
         Objects.checkFromIndexSize(srcOffset, srcSize, srcBuff.limit());
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.limit());
 
-        long size = decompressDirectByteBuffer0(dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        long size = decompressDirectByteBuffer0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
+        ZstdException.check(size);
         return (int) size;
     }
 
-    /* Replaces jni_fast_zstd.c:890-913. Each segment is sliced to the requested offset
-     * and length, matching the pointers and lengths the C passes. The public caller
-     * already checks that both buffers are direct and the ranges fit their limits, so
-     * plain capacity() suffices; the checks are redundant but kept in the C's order.
-     * Reset is a separate downcall and its result is ignored, as in the C. */
-    private long decompressDirectByteBuffer0(@NotNull ByteBuffer dst, int dstOffset, int dstSize,
-            @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        if (0 > dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (0 > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        if (dstSize > dst.capacity() - dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (srcSize > src.capacity() - srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
+    private static long decompressDirectByteBuffer0(long nativePtr, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
+        MemorySegment dctx = MemorySegment.ofAddress(nativePtr);
         ZstdBinding.resetDCtx(dctx, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        return ZstdBinding.decompressDCtxNative(dctx,
-                directSegment(dst).asSlice(dstOffset, dstSize), dstSize,
-                directSegment(src).asSlice(srcOffset, srcSize), srcSize);
+        return ZstdBinding.decompressDCtxNative(dctx, ZstdBinding.whole(dst).asSlice(dstOffset, dstSize), dstSize,
+                ZstdBinding.whole(src).asSlice(srcOffset, srcSize), srcSize);
     }
 
     /**
@@ -466,73 +345,42 @@ public class ZstdDecompressCtx implements Closeable {
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.length);
 
         ensureOpen();
-        long size = decompressByteArray0(dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        long size = ZstdBinding.isShort(dstSize, srcSize)
+                ? decompressShort(MemorySegment.ofArray(dstBuff), dstOffset, dstSize, MemorySegment.ofArray(srcBuff), srcOffset, srcSize)
+                : decompressByteArray0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
+        ZstdException.check(size);
         return (int) size;
     }
 
-    /* Replaces jni_fast_zstd.c:920-944. The critical downcall accesses both arrays
-     * directly, each sliced to the requested range, so there is no acquisition,
-     * release or acquisition-error path. The redundant checks keep the C's order,
-     * including the source end before the destination. */
-    private long decompressByteArray0(byte @NotNull [] dst, int dstOffset, int dstSize,
-            byte @NotNull [] src, int srcOffset, int srcSize) {
-        if (0 > dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (0 > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        if (srcSize > src.length - srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (dstSize > dst.length - dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-
+    private long decompressShort(@NotNull MemorySegment dst, int dstOffset, int dstSize, @NotNull MemorySegment src, int srcOffset, int srcSize) {
+        MemorySegment dctx = MemorySegment.ofAddress(nativePtr);
         ZstdBinding.resetDCtx(dctx, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        return ZstdBinding.decompressDCtx(dctx,
-                MemorySegment.ofArray(dst).asSlice(dstOffset, dstSize), dstSize,
-                MemorySegment.ofArray(src).asSlice(srcOffset, srcSize), srcSize);
+        return ZstdBinding.decompressDCtx(dctx, dst.asSlice(dstOffset, dstSize), dstSize, src.asSlice(srcOffset, srcSize), srcSize);
     }
+
+    private static native long decompressByteArray0(long nativePtr, byte @NotNull [] dst, int dstOffset, int dstSize, byte @NotNull [] src, int srcOffset, int srcSize);
 
     public synchronized int decompressByteArrayToDirectByteBuffer(@NotNull ByteBuffer dstBuff, int dstOffset, int dstSize, byte @NotNull [] srcBuff, int srcOffset, int srcSize) {
         if (!dstBuff.isDirect()) {
             throw new IllegalArgumentException("dstBuff must be a direct buffer");
+        }
+        if (dstBuff.isReadOnly()) {
+            throw new IllegalArgumentException("dstBuff must be writable");
         }
 
         Objects.checkFromIndexSize(srcOffset, srcSize, srcBuff.length);
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.limit());
 
         ensureOpen();
-        long size = decompressByteArrayToDirectByteBuffer0(dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+
+        long size = ZstdBinding.isShort(dstSize, srcSize)
+                ? decompressShort(ZstdBinding.whole(dstBuff), dstOffset, dstSize, MemorySegment.ofArray(srcBuff), srcOffset, srcSize)
+                : decompressByteArrayToDirectByteBuffer0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
+        ZstdException.check(size);
         return (int) size;
     }
 
-    /* Replaces jni_fast_zstd.c:951-978, checks in the C's order. Its bounds checks are
-     * written as `offset > length - size`, which cannot overflow, unlike the two
-     * same-kind entry points above. The public caller has already checked that dst
-     * is direct. */
-    private long decompressByteArrayToDirectByteBuffer0(@NotNull ByteBuffer dst, int dstOffset, int dstSize,
-            byte @NotNull [] src, int srcOffset, int srcSize) {
-        if (0 > dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (0 > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        if (srcOffset > src.length - srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (dstOffset > dst.capacity() - dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-
-        ZstdBinding.resetDCtx(dctx, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        return ZstdBinding.decompressDCtx(dctx,
-                directSegment(dst).asSlice(dstOffset, dstSize), dstSize,
-                MemorySegment.ofArray(src).asSlice(srcOffset, srcSize), srcSize);
-    }
+    private static native long decompressByteArrayToDirectByteBuffer0(long nativePtr, @NotNull ByteBuffer dst, int dstOffset, int dstSize, byte @NotNull [] src, int srcOffset, int srcSize);
 
     public synchronized int decompressDirectByteBufferToByteArray(byte @NotNull [] dstBuff, int dstOffset, int dstSize, @NotNull ByteBuffer srcBuff, int srcOffset, int srcSize) {
         if (!srcBuff.isDirect()) {
@@ -544,34 +392,14 @@ public class ZstdDecompressCtx implements Closeable {
 
         ensureOpen();
 
-        long size = decompressDirectByteBufferToByteArray0(dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        long size = ZstdBinding.isShort(dstSize, srcSize)
+                ? decompressShort(MemorySegment.ofArray(dstBuff), dstOffset, dstSize, ZstdBinding.whole(srcBuff), srcOffset, srcSize)
+                : decompressDirectByteBufferToByteArray0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
+        ZstdException.check(size);
         return (int) size;
     }
 
-    /* Replaces jni_fast_zstd.c:985-1012, checks in the C's order. JNI released dst with
-     * mode 0 to copy back a possible temporary; under critical(true) libzstd writes the
-     * caller's array directly, so there is nothing to copy back. */
-    private long decompressDirectByteBufferToByteArray0(byte @NotNull [] dst, int dstOffset, int dstSize,
-            @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        if (0 > dstOffset) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (0 > srcOffset) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        if (0 > srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        if (dstOffset > dst.length - dstSize) return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        if (srcOffset > src.capacity() - srcSize) return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-
-        ZstdBinding.resetDCtx(dctx, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        return ZstdBinding.decompressDCtx(dctx,
-                MemorySegment.ofArray(dst).asSlice(dstOffset, dstSize), dstSize,
-                directSegment(src).asSlice(srcOffset, srcSize), srcSize);
-    }
+    private static native long decompressDirectByteBufferToByteArray0(long nativePtr, byte @NotNull [] dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize);
 
     /* Covenience methods */
 
@@ -633,6 +461,7 @@ public class ZstdDecompressCtx implements Closeable {
         ByteBuffer dstBuf = ByteBuffer.allocateDirect(originalSize);
         int size = decompressDirectByteBuffer(dstBuf, 0, originalSize, srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
         srcBuf.position(srcBuf.limit());
+        dstBuf.limit(size);
         // Since we allocated the buffer ourselves, we know it cannot be used to hold any further decompressed data,
         // so leave the position at zero where the caller surely wants it, ready to read
         return dstBuf;

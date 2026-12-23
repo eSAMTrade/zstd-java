@@ -12,9 +12,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/**
- * Java 22 implementation using FFM for native operations.
- */
 public class Zstd {
     private static final @NotNull String maxDecompressSizeOverride = "ZstdMaxDecompressSize";
     /**
@@ -33,7 +30,7 @@ public class Zstd {
         } catch (NumberFormatException e) {
             configuredMax = 512L * 1024L * 1024L;
         }
-        MAX_DECOMPRESS_SIZE = configuredMax;
+        MAX_DECOMPRESS_SIZE = Math.min(configuredMax, Integer.MAX_VALUE); // of a byte array
     }
 
     /**
@@ -71,14 +68,14 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param src the source buffer
      * @param level compression level
      * @param checksumFlag flag to enable or disable checksum
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compress(byte @NotNull [] dst, byte @NotNull [] src, int level, boolean checksumFlag) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -96,13 +93,13 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param src the source buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compress(byte @NotNull [] dst, byte @NotNull [] src, int level) {
         return compress(dst, src, level, false);
@@ -113,7 +110,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset offset from the start of the destination buffer
@@ -124,7 +121,7 @@ public class Zstd {
      * @param level compression level
      * @param checksumFlag flag to enable or disable checksum
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressByteArray(byte @NotNull [] dst, int dstOffset, int dstSize, byte @NotNull [] src, int srcOffset, int srcSize, int level, boolean checksumFlag) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -142,7 +139,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset offset from the start of the destination buffer
@@ -152,7 +149,7 @@ public class Zstd {
      * @param srcSize available data in the source buffer after the offset
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressByteArray(byte @NotNull [] dst, int dstOffset, int dstSize, byte @NotNull [] src, int srcOffset, int srcSize, int level) {
         return compressByteArray(dst, dstOffset, dstSize, src, srcOffset, srcSize, level, false);
@@ -163,7 +160,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset offset from the start of the destination buffer
@@ -174,7 +171,7 @@ public class Zstd {
      * @param level compression level
      * @param checksumFlag flag to enable or disable checksum
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressDirectByteBuffer(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, int level, boolean checksumFlag) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -192,7 +189,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset offset from the start of the destination buffer
@@ -202,7 +199,7 @@ public class Zstd {
      * @param srcSize available data in the source buffer after the offset
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressDirectByteBuffer(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, int level) {
         return compressDirectByteBuffer(dst, dstOffset, dstSize, src, srcOffset, srcSize, level, false);
@@ -214,7 +211,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst pointer to the destination buffer
      * @param dstSize available space in the destination buffer
@@ -223,17 +220,10 @@ public class Zstd {
      * @param level compression level
      * @param checksumFlag flag to enable or disable checksum
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressUnsafe(long dst, long dstSize, long src, long srcSize, int level, boolean checksumFlag) {
-        MemorySegment cctx = ZstdBinding.createCCtx();
-        try {
-            ZstdBinding.setCCtxParameter(cctx, ZstdBinding.ZSTD_C_COMPRESSION_LEVEL, level);
-            ZstdBinding.setCCtxParameter(cctx, ZstdBinding.ZSTD_C_CHECKSUM_FLAG, checksumFlag ? 1 : 0);
-            return ZstdBinding.compress2Native(cctx, MemorySegment.ofAddress(dst), dstSize, MemorySegment.ofAddress(src), srcSize);
-        } finally {
-            ZstdBinding.freeCCtx(cctx);
-        }
+        return ZstdBinding.compress(MemorySegment.ofAddress(dst), dstSize, MemorySegment.ofAddress(src), srcSize, level, checksumFlag);
     }
 
     /**
@@ -241,7 +231,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst pointer to the destination buffer
      * @param dstSize available space in the destination buffer
@@ -249,7 +239,7 @@ public class Zstd {
      * @param srcSize available data in the source buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressUnsafe(long dst, long dstSize, long src, long srcSize, int level) {
         return compressUnsafe(dst, dstSize, src, srcSize, level, false);
@@ -260,7 +250,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -270,7 +260,7 @@ public class Zstd {
      * @param dict the dictionary buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressUsingDict (byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, int length, byte @NotNull [] dict, int level) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -288,7 +278,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -297,7 +287,7 @@ public class Zstd {
      * @param dict the dictionary buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressUsingDict (byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, byte @NotNull [] dict, int level) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -315,7 +305,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -326,7 +316,7 @@ public class Zstd {
      * @param dict the dictionary buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressDirectByteBufferUsingDict(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, byte @NotNull [] dict, int level) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -344,7 +334,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -353,7 +343,7 @@ public class Zstd {
      * @param length the length of available data in 'src' after `srcOffset'
      * @param dict the dictionary
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressFastDict(byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, int length, @NotNull ZstdDictCompress dict) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -371,7 +361,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -379,7 +369,7 @@ public class Zstd {
      * @param srcOffset the start offset of 'src'
      * @param dict the dictionary
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressFastDict(byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, @NotNull ZstdDictCompress dict) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -408,7 +398,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param dstOffset the start offset of 'dst'
@@ -418,7 +408,7 @@ public class Zstd {
      * @param srcSize the length of 'src'
      * @param dict the dictionary
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compressDirectByteBufferFastDict(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, @NotNull ZstdDictCompress dict) {
         ZstdCompressCtx ctx = new ZstdCompressCtx();
@@ -439,7 +429,7 @@ public class Zstd {
      * @param dst the destination buffer
      * @param src the source buffer
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompress(byte @NotNull [] dst, byte @NotNull [] src) {
@@ -472,7 +462,7 @@ public class Zstd {
      * @param srcOffset offset from the start of the source buffer
      * @param srcSize available data in the source buffer after the offset
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressByteArray(byte @NotNull [] dst, int dstOffset, int dstSize, byte @NotNull [] src, int srcOffset, int srcSize) {
@@ -497,7 +487,7 @@ public class Zstd {
      * @param srcSize available data in the source buffer after the offset
      *
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressDirectByteBuffer(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
@@ -520,7 +510,7 @@ public class Zstd {
      * @param srcSize available data in the source buffer after the offset
      *
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressUnsafe(long dst, long dstSize, long src, long srcSize) {
@@ -539,7 +529,7 @@ public class Zstd {
      * @param length the length of 'src'
      * @param dict the dictionary buffer
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressUsingDict(byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, int length, byte @NotNull [] dict) {
@@ -565,7 +555,7 @@ public class Zstd {
      * @param srcSize the  size of 'src'
      * @param dict the dictionary buffer
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressDirectByteBufferUsingDict(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, byte @NotNull [] dict) {
@@ -590,7 +580,7 @@ public class Zstd {
      * @param length the length of 'src'
      * @param dict the dictionary
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressFastDict(byte @NotNull [] dst, int dstOffset, byte @NotNull [] src, int srcOffset, int length, @NotNull ZstdDictDecompress dict) {
@@ -616,7 +606,7 @@ public class Zstd {
      * @param srcSize the size of 'src'
      * @param dict the dictionary
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      *
      */
     public static long decompressDirectByteBufferFastDict(@NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize, @NotNull ZstdDictDecompress dict) {
@@ -630,158 +620,97 @@ public class Zstd {
     }
 
     /* Advance API */
-    public static int loadDictDecompress(long stream, byte @NotNull [] dict, int dict_size) {
-        if (dict == null) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        return (int) ZstdBinding.loadDDictionary(
-                MemorySegment.ofAddress(stream), MemorySegment.ofArray(dict), dict_size);
-    }
+    public static native int loadDictDecompress(long stream, byte @NotNull [] dict, int dict_size);
     public static int loadFastDictDecompress(long stream, @NotNull ZstdDictDecompress dict) {
-        if (dict == null) {
+        if (dict == null || dict.nativePtr() == 0) {
             return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
         }
-        long pointer = dict.nativePtr();
-        if (pointer == 0) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        try {
-            return (int) ZstdBinding.refDDict(MemorySegment.ofAddress(stream), MemorySegment.ofAddress(pointer));
-        } finally {
-            // JNI kept its object argument alive through the native call as well.
-            Reference.reachabilityFence(dict);
-        }
+        int result = (int) ZstdBinding.refDDict(MemorySegment.ofAddress(stream), MemorySegment.ofAddress(dict.nativePtr()));
+        Reference.reachabilityFence(dict);
+        return result;
     }
-    public static int loadDictCompress(long stream, byte @NotNull [] dict, int dict_size) {
-        if (dict == null) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        return (int) ZstdBinding.loadDictionary(
-                MemorySegment.ofAddress(stream), MemorySegment.ofArray(dict), dict_size);
-    }
+    public static native int loadDictCompress(long stream, byte @NotNull [] dict, int dict_size);
     public static int loadFastDictCompress(long stream, @NotNull ZstdDictCompress dict) {
-        if (dict == null) {
+        if (dict == null || dict.nativePtr() == 0) {
             return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
         }
-        long pointer = dict.nativePtr();
-        if (pointer == 0) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        try {
-            return (int) ZstdBinding.refCDict(MemorySegment.ofAddress(stream), MemorySegment.ofAddress(pointer));
-        } finally {
-            // JNI kept its object argument alive through the native call as well.
-            Reference.reachabilityFence(dict);
-        }
+        int result = (int) ZstdBinding.refCDict(MemorySegment.ofAddress(stream), MemorySegment.ofAddress(dict.nativePtr()));
+        Reference.reachabilityFence(dict);
+        return result;
     }
     public static void registerSequenceProducer(long stream, long seqProdState, long seqProdFunction) {
-        ZstdBinding.registerSequenceProducer(
-                MemorySegment.ofAddress(stream),
-                MemorySegment.ofAddress(seqProdState),
+        ZstdBinding.registerSequenceProducer(MemorySegment.ofAddress(stream), MemorySegment.ofAddress(seqProdState),
                 MemorySegment.ofAddress(seqProdFunction));
     }
     public static int setCompressionChecksums(long stream, boolean useChecksums) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream),
-                ZstdBinding.ZSTD_C_CHECKSUM_FLAG,
-                useChecksums ? 1 : 0);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_CHECKSUM_FLAG, useChecksums ? 1 : 0);
     }
     public static int setCompressionMagicless(long stream, boolean useMagicless) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream),
-                ZstdBinding.ZSTD_C_FORMAT,
-                useMagicless ? ZstdBinding.ZSTD_F_ZSTD1_MAGICLESS : ZstdBinding.ZSTD_F_ZSTD1);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_FORMAT, useMagicless ? ZstdBinding.ZSTD_F_ZSTD1_MAGICLESS : ZstdBinding.ZSTD_F_ZSTD1);
     }
     public static int setCompressionLevel(long stream, int level) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_COMPRESSION_LEVEL, level);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_COMPRESSION_LEVEL, level);
     }
     public static int setCompressionLong(long stream, int windowLog) {
         MemorySegment cctx = MemorySegment.ofAddress(stream);
-        boolean enabled = windowLog >= ZstdBinding.ZSTD_WINDOWLOG_MIN
-                && windowLog <= ZstdBinding.ZSTD_WINDOWLOG_LIMIT_DEFAULT;
-        long result = ZstdBinding.setCCtxParameter(
-                cctx,
-                ZstdBinding.ZSTD_C_ENABLE_LONG_DISTANCE_MATCHING,
+        boolean enabled = windowLog >= ZstdBinding.ZSTD_WINDOWLOG_MIN && windowLog <= ZstdBinding.ZSTD_WINDOWLOG_LIMIT_DEFAULT;
+        long result = ZstdBinding.setCCtxParameter(cctx, ZstdBinding.ZSTD_C_ENABLE_LONG_DISTANCE_MATCHING,
                 enabled ? ZstdBinding.ZSTD_PS_ENABLE : ZstdBinding.ZSTD_PS_DISABLE);
-        if (ZstdBinding.isErrorCode(result)) {
+        if (ZstdBinding.isError(result)) {
             return (int) result;
         }
         return (int) ZstdBinding.setCCtxParameter(cctx, ZstdBinding.ZSTD_C_WINDOW_LOG, enabled ? windowLog : 0);
     }
     public static int setCompressionWorkers(long stream, int workers) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_NB_WORKERS, workers);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_NB_WORKERS, workers);
     }
     public static int setCompressionOverlapLog(long stream, int overlapLog) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_OVERLAP_LOG, overlapLog);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_OVERLAP_LOG, overlapLog);
     }
     public static int setCompressionJobSize(long stream, int jobSize) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_JOB_SIZE, jobSize);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_JOB_SIZE, jobSize);
     }
     public static int setCompressionTargetLength(long stream, int targetLength) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_TARGET_LENGTH, targetLength);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_TARGET_LENGTH, targetLength);
     }
     public static int setCompressionMinMatch(long stream, int minMatch) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_MIN_MATCH, minMatch);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_MIN_MATCH, minMatch);
     }
     public static int setCompressionSearchLog(long stream, int searchLog) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_SEARCH_LOG, searchLog);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_SEARCH_LOG, searchLog);
     }
     public static int setCompressionChainLog(long stream, int chainLog) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_CHAIN_LOG, chainLog);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_CHAIN_LOG, chainLog);
     }
     public static int setCompressionHashLog(long stream, int hashLog) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_HASH_LOG, hashLog);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_HASH_LOG, hashLog);
     }
     public static int setCompressionWindowLog(long stream, int windowLog) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_WINDOW_LOG, windowLog);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_WINDOW_LOG, windowLog);
     }
     public static int setCompressionStrategy(long stream, int strategy) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_STRATEGY, strategy);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_STRATEGY, strategy);
     }
     public static int setDecompressionLongMax(long stream, int windowLogMax) {
-        return (int) ZstdBinding.setDCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_D_WINDOW_LOG_MAX, windowLogMax);
+        return (int) ZstdBinding.setDCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_D_WINDOW_LOG_MAX, windowLogMax);
     }
     public static int setDecompressionMagicless(long stream, boolean useMagicless) {
-        return (int) ZstdBinding.setDCtxParameter(
-                MemorySegment.ofAddress(stream),
-                ZstdBinding.ZSTD_D_FORMAT,
-                useMagicless ? ZstdBinding.ZSTD_F_ZSTD1_MAGICLESS : ZstdBinding.ZSTD_F_ZSTD1);
+        return (int) ZstdBinding.setDCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_D_FORMAT, useMagicless ? ZstdBinding.ZSTD_F_ZSTD1_MAGICLESS : ZstdBinding.ZSTD_F_ZSTD1);
     }
     public static int setRefMultipleDDicts(long stream, boolean useMultiple) {
-        return (int) ZstdBinding.setDCtxParameter(
-                MemorySegment.ofAddress(stream),
-                ZstdBinding.ZSTD_D_REF_MULTIPLE_DDICTS,
-                useMultiple ? ZstdBinding.ZSTD_RMD_REF_MULTIPLE_DDICTS : ZstdBinding.ZSTD_RMD_REF_SINGLE_DDICT);
+        return (int) ZstdBinding.setDCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_D_REF_MULTIPLE_DDICTS, useMultiple ? ZstdBinding.ZSTD_RMD_REF_MULTIPLE_DDICTS : ZstdBinding.ZSTD_RMD_REF_SINGLE_DDICT);
     }
     public static int setValidateSequences(long stream, int validateSequences) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_VALIDATE_SEQUENCES, validateSequences);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_VALIDATE_SEQUENCES, validateSequences);
     }
     public static int setSequenceProducerFallback(long stream, boolean fallbackFlag) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream),
-                ZstdBinding.ZSTD_C_ENABLE_SEQ_PRODUCER_FALLBACK,
-                fallbackFlag ? 1 : 0);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_ENABLE_SEQ_PRODUCER_FALLBACK, fallbackFlag ? 1 : 0);
     }
     public static int setSearchForExternalRepcodes(long stream, int searchRepcodes) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_SEARCH_FOR_EXTERNAL_REPCODES, searchRepcodes);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_SEARCH_FOR_EXTERNAL_REPCODES, searchRepcodes);
     }
     public static int setEnableLongDistanceMatching(long stream, int enableLDM) {
-        return (int) ZstdBinding.setCCtxParameter(
-                MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_ENABLE_LONG_DISTANCE_MATCHING, enableLDM);
+        return (int) ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(stream), ZstdBinding.ZSTD_C_ENABLE_LONG_DISTANCE_MATCHING, enableLDM);
     }
 
     /* Utility methods */
@@ -802,17 +731,15 @@ public class Zstd {
             throw new ArrayIndexOutOfBoundsException(srcPosition + srcSize);
         }
 
-        long size = findFrameCompressedSize0(src, srcPosition, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
+        long size = srcSize <= ZstdBinding.MAX_CRITICAL_DECOMPRESS
+                ? ZstdBinding.findFrameCompressedSizeCritical(MemorySegment.ofArray(src).asSlice(srcPosition, srcSize), srcSize)
+                : findFrameCompressedSize0(src, srcPosition, srcSize);
+        ZstdException.check(size);
 
         return size;
     }
 
-    private static long findFrameCompressedSize0(byte @NotNull [] src, int srcPosition, int srcSize) {
-        return ZstdBinding.findFrameCompressedSize(MemorySegment.ofArray(src).asSlice(srcPosition), srcSize);
-    }
+    private static native long findFrameCompressedSize0(byte @NotNull [] src, int srcPosition, int srcSize);
 
     /**
      * Return the compressed size of a frame within a buffer.
@@ -847,6 +774,9 @@ public class Zstd {
      *         negative if there is an error decoding the frame header
      */
     public static long findFrameCompressedSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return findDirectByteBufferFrameCompressedSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -860,15 +790,10 @@ public class Zstd {
      *         negative if there is an error decoding the frame header
      */
     public static long findDirectByteBufferFrameCompressedSize(@NotNull ByteBuffer src, int srcPosition, int srcSize) {
-        int capacity = src != null && src.isDirect() ? src.capacity() : -1;
-        if (srcPosition < 0 || srcSize < 0 || srcPosition > capacity - srcSize) {
+        if (src == null || !src.isDirect() || srcPosition < 0 || srcSize < 0 || srcPosition > src.capacity() - srcSize) {
             return -ZstdBinding.ZSTD_ERROR_GENERIC;
         }
-        MemorySegment source = fullBuffer(src);
-        if (source.address() == 0) {
-            return ZstdBinding.asSizeT(-ZstdBinding.ZSTD_ERROR_MEMORY_ALLOCATION);
-        }
-        return ZstdBinding.findFrameCompressedSizeNative(source.asSlice(srcPosition), srcSize);
+        return ZstdBinding.findFrameCompressedSize(ZstdBinding.whole(src).asSlice(srcPosition, srcSize), srcSize);
     }
 
     /**
@@ -879,8 +804,8 @@ public class Zstd {
      * @param srcSize length of the compressed data inside the src buffer
      * @param magicless whether the buffer contains a magicless frame
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition, int srcSize, boolean magicless) {
         if (srcPosition < 0 || srcPosition >= src.length) {
@@ -893,7 +818,7 @@ public class Zstd {
     }
 
     private static long getFrameContentSize0(byte @NotNull [] src, int srcPosition, int srcSize, boolean magicless) {
-        return ZstdBinding.frameContentSize(MemorySegment.ofArray(src).asSlice(srcPosition), srcSize, magicless);
+        return ZstdBinding.frameContentSize(MemorySegment.ofArray(src).asSlice(srcPosition, srcSize), srcSize, magicless);
     }
 
     /**
@@ -920,8 +845,7 @@ public class Zstd {
     }
 
     private static long decompressedSize0(byte @NotNull [] src, int srcPosition, int srcSize, boolean magicless) {
-        // JNI tests an unsigned size_t <= 0: only zero is clamped, not error sentinels.
-        return getFrameContentSize0(src, srcPosition, srcSize, magicless);
+        return Math.max(0, getFrameContentSize0(src, srcPosition, srcSize, magicless));
     }
 
     /**
@@ -931,8 +855,8 @@ public class Zstd {
      * @param srcPosition offset of the compressed data inside the src buffer
      * @param srcSize length of the compressed data inside the src buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition, int srcSize) {
         return getFrameContentSize(src, srcPosition, srcSize, false);
@@ -960,8 +884,8 @@ public class Zstd {
      * @param src the compressed buffer
      * @param srcPosition offset of the compressed data inside the src buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition) {
         return getFrameContentSize(src, srcPosition, src.length - srcPosition);
@@ -987,8 +911,8 @@ public class Zstd {
      *
      * @param src the compressed buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src) {
         return getFrameContentSize(src, 0);
@@ -1022,8 +946,10 @@ public class Zstd {
      */
     @Deprecated
     public static long decompressedDirectByteBufferSize(@NotNull ByteBuffer src, int srcPosition, int srcSize, boolean magicless) {
-        // Same unsigned-zero check as decompressedSize0 in JNI.
-        return getDirectByteBufferFrameContentSize(src, srcPosition, srcSize, magicless);
+        if (src == null || !src.isDirect() || srcPosition < 0 || srcSize < 0 || srcPosition > src.capacity() - srcSize) {
+            return -ZstdBinding.ZSTD_ERROR_GENERIC;
+        }
+        return Math.max(0, getDirectByteBufferFrameContentSize(src, srcPosition, srcSize, magicless));
     }
 
     /**
@@ -1034,19 +960,14 @@ public class Zstd {
      * @param srcSize length of the compressed data inside the src buffe
      * @param magicless whether the buffer contains a magicless frame
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getDirectByteBufferFrameContentSize(@NotNull ByteBuffer src, int srcPosition, int srcSize, boolean magicless) {
-        int capacity = src != null && src.isDirect() ? src.capacity() : -1;
-        if (srcPosition < 0 || srcSize < 0 || srcPosition > capacity - srcSize) {
+        if (src == null || !src.isDirect() || srcPosition < 0 || srcSize < 0 || srcPosition > src.capacity() - srcSize) {
             return -ZstdBinding.ZSTD_ERROR_GENERIC;
         }
-        MemorySegment source = fullBuffer(src);
-        if (source.address() == 0) {
-            return ZstdBinding.asSizeT(-ZstdBinding.ZSTD_ERROR_MEMORY_ALLOCATION);
-        }
-        return ZstdBinding.frameContentSizeNative(source.asSlice(srcPosition), srcSize, magicless);
+        return ZstdBinding.frameContentSize(ZstdBinding.whole(src).asSlice(srcPosition, srcSize), srcSize, magicless);
     }
 
     /**
@@ -1072,8 +993,8 @@ public class Zstd {
      * @param srcPosition offset of the compressed data inside the src buffer
      * @param srcSize length of the compressed data inside the src buffe
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getDirectByteBufferFrameContentSize(@NotNull ByteBuffer src, int srcPosition, int srcSize) {
         return getDirectByteBufferFrameContentSize(src, srcPosition, srcSize, false);
@@ -1178,6 +1099,7 @@ public class Zstd {
         return ZstdBinding.ZSTD_ERROR_DST_BUFFER_NULL;
     }
 
+
     /**
      * Creates a new dictionary to tune a kind of samples
      *
@@ -1185,7 +1107,7 @@ public class Zstd {
      * @param dictBuffer the new dictionary buffer
      * @param legacy  use the legacy training algorithm; otherwise cover
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBuffer(byte @NotNull [][] samples, byte @NotNull [] dictBuffer, boolean legacy) {
         return trainFromBuffer(samples, dictBuffer, legacy, 0);
@@ -1199,7 +1121,7 @@ public class Zstd {
      * @param legacy  use the legacy training algorithm; otherwise cover
      * @param compressionLevel  optimal if using the same level as when compressing.
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBuffer(byte @NotNull [][] samples, byte @NotNull [] dictBuffer, boolean legacy, int compressionLevel) {
         Objects.requireNonNull(samples, "samples");
@@ -1230,22 +1152,18 @@ public class Zstd {
                 ZstdBinding.setSampleSize(sizes, i, samples[i].length);
                 total += samples[i].length;
             }
-            MemorySegment packed = ZstdBinding.allocateTrainingBuffer(arena, total);
+            MemorySegment packed = arena.allocate(total);
             long cursor = 0;
             for (byte[] sample : samples) {
                 MemorySegment.copy(MemorySegment.ofArray(sample), 0, packed, cursor, sample.length);
                 cursor += sample.length;
             }
-            MemorySegment output = ZstdBinding.allocateTrainingBuffer(arena, dictBuffer.length);
-            MemorySegment heapOutput = MemorySegment.ofArray(dictBuffer);
-            output.copyFrom(heapOutput);
-            try {
-                return ZstdBinding.trainDictionary(arena, output, packed, sizes,
-                        samples.length, legacy, compressionLevel);
-            } finally {
-                // JNI releases with mode 0, including partially written output on errors.
-                heapOutput.copyFrom(output);
+            MemorySegment output = arena.allocate(dictBuffer.length);
+            long size = ZstdBinding.trainDictionary(arena, output, packed, sizes, samples.length, legacy, compressionLevel);
+            if (!ZstdBinding.isError(size)) {
+                MemorySegment.copy(output, 0, MemorySegment.ofArray(dictBuffer), 0, size);
             }
+            return size;
         }
     }
 
@@ -1257,11 +1175,12 @@ public class Zstd {
      * @param dictBuffer the new dictionary buffer (preallocated direct byte buffer)
      * @param legacy  use the legacy training algorithm; oter
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBufferDirect(@NotNull ByteBuffer samples, int @NotNull [] sampleSizes, @NotNull ByteBuffer dictBuffer, boolean legacy) {
         return trainFromBufferDirect(samples, sampleSizes, dictBuffer, legacy, 0);
     }
+
 
     /**
      * Creates a new dictionary to tune a kind of samples
@@ -1272,12 +1191,15 @@ public class Zstd {
      * @param legacy  use the legacy training algorithm; oter
      * @param compressionLevel  optimal if using the same level as when compressing.
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBufferDirect(@NotNull ByteBuffer samples, int @NotNull [] sampleSizes, @NotNull ByteBuffer dictBuffer, boolean legacy, int compressionLevel) {
         Objects.requireNonNull(samples, "samples");
         Objects.requireNonNull(sampleSizes, "sampleSizes");
         Objects.requireNonNull(dictBuffer, "dictBuffer");
+        if (dictBuffer.isReadOnly()) {
+            throw new IllegalArgumentException("dictBuffer must be writable");
+        }
         if (sampleSizes.length <= 10) {
             throw new ZstdException(Zstd.errGeneric(), "nb of samples too low");
         }
@@ -1295,35 +1217,23 @@ public class Zstd {
     }
 
 
-    // JNI addresses the buffer base, ignoring position/limit without changing them.
-    private static MemorySegment fullBuffer(ByteBuffer buffer) {
-        return MemorySegment.ofBuffer(buffer.duplicate().clear());
-    }
-
     private static long trainFromBufferDirect0(@NotNull ByteBuffer samples, int @NotNull [] sampleSizes, @NotNull ByteBuffer dictBuffer, boolean legacy, int compressionLevel) {
-        long allocationError = ZstdBinding.asSizeT(-ZstdBinding.ZSTD_ERROR_MEMORY_ALLOCATION);
-        if (!samples.isDirect() || !dictBuffer.isDirect()) {
-            return allocationError;
+        sampleSizes = sampleSizes.clone(); // so that they stay as they are checked
+        long total = 0;
+        boolean valid = samples.isDirect() && dictBuffer.isDirect();
+        for (int size : sampleSizes) {
+            valid &= size >= 0;
+            total += size;
         }
-        MemorySegment packed = fullBuffer(samples);
-        MemorySegment output = fullBuffer(dictBuffer);
-        if (packed.address() == 0 || output.address() == 0) {
-            return allocationError;
+        if (!valid || total > samples.capacity()) {
+            return ZstdBinding.asSizeT(-ZstdBinding.ZSTD_ERROR_MEMORY_ALLOCATION); // as in the JNI code
         }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment sizes = ZstdBinding.allocateSampleSizes(arena, sampleSizes.length);
-            long total = 0;
             for (int i = 0; i < sampleSizes.length; i++) {
-                if (sampleSizes[i] < 0) {
-                    return allocationError;
-                }
-                total += sampleSizes[i];
                 ZstdBinding.setSampleSize(sizes, i, sampleSizes[i]);
             }
-            if (total > packed.byteSize()) {
-                return allocationError;
-            }
-            return ZstdBinding.trainDictionary(arena, output, packed, sizes,
+            return ZstdBinding.trainDictionary(arena, ZstdBinding.whole(dictBuffer), ZstdBinding.whole(samples), sizes,
                     sampleSizes.length, legacy, compressionLevel);
         }
     }
@@ -1335,21 +1245,25 @@ public class Zstd {
      * @return DictId or 0 if not available
      */
     public static long getDictIdFromFrame(byte @NotNull [] src) {
-        return ZstdBinding.getDictIDFromFrame(MemorySegment.ofArray(src), src.length);
+        return src == null ? 0 : ZstdBinding.getDictIDFromFrame(MemorySegment.ofArray(src), src.length);
     }
 
     /**
-     * Get DictId from a compressed ByteBuffer frame
+     * Get DictId of a compressed frame that is at the start of a direct buffer, whatever the position and the
+     * limit of the buffer are. For a frame somewhere else use a {@link ByteBuffer#slice()}.
      *
      * @param src compressed frame
      * @return DictId or 0 if not available
      */
     public static long getDictIdFromFrameBuffer(@NotNull ByteBuffer src) {
-        if (src == null || !src.isDirect() || src.capacity() == 0) {
-            return 0;
+        if (!src.isDirect()) {
+            throw new IllegalArgumentException("src must be a direct buffer");
         }
-        MemorySegment source = fullBuffer(src);
-        return source.address() == 0 ? 0 : ZstdBinding.getDictIDFromFrameNative(source, source.byteSize());
+        return getDictIdFromFrameBuffer0(src);
+    }
+
+    private static long getDictIdFromFrameBuffer0(@NotNull ByteBuffer src) {
+        return ZstdBinding.getDictIDFromFrame(ZstdBinding.whole(src), src.capacity());
     }
 
     /**
@@ -1359,15 +1273,11 @@ public class Zstd {
      * @return DictId or 0 if not available
      */
     public static long getDictIdFromDict(byte @NotNull [] dict) {
-        return ZstdBinding.getDictIDFromDict(MemorySegment.ofArray(dict), dict.length);
+        return dict == null ? 0 : ZstdBinding.getDictIDFromDict(MemorySegment.ofArray(dict), dict.length);
     }
 
     private static long getDictIdFromDictDirect(@NotNull ByteBuffer dict, int offset, int length) {
-        if (!dict.isDirect()) {
-            return 0;
-        }
-        MemorySegment source = fullBuffer(dict);
-        return source.address() == 0 ? 0 : ZstdBinding.getDictIDFromDict(source.asSlice(offset), length);
+        return ZstdBinding.getDictIDFromDict(ZstdBinding.whole(dict).asSlice(offset, length), length);
     }
 
     /**
@@ -1377,15 +1287,10 @@ public class Zstd {
      * @return DictId or 0 if not available
      */
     public static long getDictIdFromDictDirect(@NotNull ByteBuffer dict) {
-        int pos = dict.position();
-        int length = dict.limit() - pos;
         if (!dict.isDirect()) {
             throw new IllegalArgumentException("dict must be a direct buffer");
         }
-        if (length < 0) {
-            throw new IllegalArgumentException("dict cannot be empty.");
-        }
-        return getDictIdFromDictDirect(dict, pos, length);
+        return getDictIdFromDictDirect(dict, dict.position(), dict.remaining());
     }
 
     /* Stub methods for backward comatibility
@@ -1397,7 +1302,7 @@ public class Zstd {
      * @param samples the samples buffer array
      * @param dictBuffer the new dictionary buffer
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBuffer(byte @NotNull [][] samples, byte @NotNull [] dictBuffer) {
         return trainFromBuffer(samples, dictBuffer, false);
@@ -1410,7 +1315,7 @@ public class Zstd {
      * @param sampleSizes java integer array of sizes
      * @param dictBuffer the new dictionary buffer (preallocated direct byte buffer)
      * @return the number of bytes into buffer 'dictBuffer' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long trainFromBufferDirect(@NotNull ByteBuffer samples, int @NotNull [] sampleSizes, @NotNull ByteBuffer dictBuffer) {
         return trainFromBufferDirect(samples, sampleSizes, dictBuffer, false);
@@ -1445,12 +1350,10 @@ public class Zstd {
         return ZstdBinding.ZSTD_SEARCHLOG_MAX;
     }
     public static int searchLengthMin() {
-        // The base API declares this method, but has no JNI implementation.
-        throw new UnsatisfiedLinkError("'int com.esamtrade.zstd.Zstd.searchLengthMin()'");
+        return ZstdBinding.ZSTD_MINMATCH_MIN;
     }
     public static int searchLengthMax() {
-        // The base API declares this method, but has no JNI implementation.
-        throw new UnsatisfiedLinkError("'int com.esamtrade.zstd.Zstd.searchLengthMax()'");
+        return ZstdBinding.ZSTD_MINMATCH_MAX;
     }
     public static int blockSizeMax() {
         return ZstdBinding.ZSTD_BLOCKSIZE_MAX;
@@ -1460,10 +1363,10 @@ public class Zstd {
     }
     /* Min/max compression levels */
     public static int minCompressionLevel() {
-        return ZstdBinding.minCLevel();
+        return ZstdBinding.ZSTD_MIN_CLEVEL;
     }
     public static int maxCompressionLevel() {
-        return ZstdBinding.maxCLevel();
+        return ZstdBinding.ZSTD_MAX_CLEVEL;
     }
 
 
@@ -1546,32 +1449,6 @@ public class Zstd {
         } finally {
             ctx.close();
         }
-
-        /*
-
-        if (!srcBuf.isDirect()) {
-            throw new IllegalArgumentException("srcBuf must be a direct buffer");
-        }
-
-        if (!dstBuf.isDirect()) {
-            throw new IllegalArgumentException("dstBuf must be a direct buffer");
-        }
-
-        long size = compressDirectByteBuffer(dstBuf, // compress into dstBuf
-                dstBuf.position(),                   // write compressed data starting at offset position()
-                dstBuf.limit() - dstBuf.position(),  // write no more than limit() - position() bytes
-                srcBuf,                              // read data to compress from srcBuf
-                srcBuf.position(),                   // start reading at position()
-                srcBuf.limit() - srcBuf.position(),  // read limit() - position() bytes
-                level,                               // use this compression level
-                checksumFlag);                       // enable or disable checksum based on this flag
-        if (isError(size)) {
-            throw new ZstdException(size);
-        }
-        srcBuf.position(srcBuf.limit());
-        dstBuf.position(dstBuf.position() + (int) size);
-        return (int) size;
-        */
     }
 
     public static int compress(@NotNull ByteBuffer dstBuf, @NotNull ByteBuffer srcBuf, int level) {
@@ -1653,14 +1530,14 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dst the destination buffer
      * @param src the source buffer
      * @param dict the dictionary buffer
      * @param level compression level
      * @return  the number of bytes written into buffer 'dst' or an error code if
-     *          it fails (which can be tested using zstd_java_isError())
+     *          it fails (which can be tested using ZSTD_isError())
      */
     public static long compress(byte @NotNull [] dst, byte @NotNull [] src, byte @NotNull [] dict, int level) {
         return compressUsingDict(dst, 0, src, 0, src.length, dict, level);
@@ -1671,7 +1548,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dstBuff the destination buffer
      * @param srcBuff the source buffer
@@ -1695,7 +1572,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param srcBuff the source buffer
      * @param dict the dictionary buffer
@@ -1718,7 +1595,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param dstBuff the destination buffer
      * @param srcBuff the source buffer
@@ -1741,7 +1618,7 @@ public class Zstd {
      *
      * Destination buffer should be sized to handle worst cases situations (input
      * data not compressible). Worst case size evaluation is provided by function
-     * zstd_java_compressBound().
+     * ZSTD_compressBound().
      *
      * @param srcBuff the source buffer
      * @param dict the dictionary buffer
@@ -1795,17 +1672,8 @@ public class Zstd {
 
         int srcPosition = 0;
         int decompressedPosition = 0;
-        for (int i = 0; i < frames.size(); i++) {
-            FrameData frameInfo = frames.get(i);
-            long size = decompressByteArray(decompressedData, decompressedPosition, (int) frameInfo.contentSize, src, srcPosition, (int) frameInfo.compressedSize);
-            if (Zstd.isError(size)) {
-                throw new ZstdException(size, String.format("error %s while decompressing %d frame", Zstd.getErrorName(size), i));
-            }
-
-            if (size != frameInfo.contentSize) {
-                throw new IllegalStateException("decompressed size mismatch");
-            }
-
+        for (FrameData frameInfo : frames) {
+            decompressByteArray(decompressedData, decompressedPosition, (int) frameInfo.contentSize, src, srcPosition, (int) frameInfo.compressedSize);
             srcPosition += (int) frameInfo.compressedSize;
             decompressedPosition += (int) frameInfo.contentSize;
         }
@@ -1822,12 +1690,6 @@ public class Zstd {
             FrameData frameData = new FrameData(src, srcPosition);
 
             frames.add(frameData);
-            if (frameData.compressedSize > src.length - srcPosition) {
-                throw new RuntimeException("Invalid compressed size");
-            }
-            if (frameData.contentSize < 0) {
-                throw new RuntimeException("Frame content size is invalid");
-            }
             if (frameData.contentSize > MAX_DECOMPRESS_SIZE) {
                 throw new RuntimeException("Frame content size is too large");
             }
@@ -1870,18 +1732,7 @@ public class Zstd {
      */
     public static byte @NotNull [] decompressFrame(byte @NotNull [] src, int srcOffset) {
         int compressedSize = (int) findFrameCompressedSize(src, srcOffset);
-        long contentSize = getFrameContentSize(src, srcOffset, compressedSize);
-        if (Zstd.isError(contentSize)) {
-            // known error at the moment, but not for getErrorName
-            if (contentSize == -1) {
-                throw new ZstdException(contentSize, "Content size is unknown");
-            }
-            // otherwise let ZstdException get error message itself
-            throw new ZstdException(contentSize);
-        }
-        if (contentSize < 0) {
-            throw new RuntimeException("Frame content size is invalid");
-        }
+        long contentSize = getKnownFrameContentSize(src, srcOffset, compressedSize);
         if (contentSize > MAX_DECOMPRESS_SIZE) {
             throw new RuntimeException("Frame content size is too large");
         }
@@ -1995,7 +1846,7 @@ public class Zstd {
      * @param src the source buffer
      * @param dict the dictionary buffer
      * @return the number of bytes decompressed into destination buffer (originalSize)
-     *          or an errorCode if it fails (which can be tested using zstd_java_isError())
+     *          or an errorCode if it fails (which can be tested using ZSTD_isError())
      */
     public static long decompress(byte @NotNull [] dst, byte @NotNull [] src, byte @NotNull [] dict) {
         return decompressUsingDict(dst, 0, src, 0, src.length, dict);
@@ -2030,6 +1881,9 @@ public class Zstd {
      */
     @Deprecated
     public static long decompressedSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return decompressedDirectByteBufferSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -2040,10 +1894,13 @@ public class Zstd {
      *               compressed data whose decompressed size is being queried, and that the limit() of this buffer marks its
      *               end.
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return getDirectByteBufferFrameContentSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -2167,22 +2024,22 @@ public class Zstd {
         return buffer;
     }
 
+    /** Of a frame whose compressed size was found, so its header is valid. */
+    private static long getKnownFrameContentSize(byte @NotNull [] src, int srcPosition, int compressedSize) {
+        long contentSize = getFrameContentSize(src, srcPosition, compressedSize);
+        if (contentSize < 0) {
+            throw new ZstdException(contentSize, "Content size is unknown");
+        }
+        return contentSize;
+    }
+
     private static class FrameData {
         final long contentSize;
         final long compressedSize;
 
         FrameData(byte @NotNull [] src, int srcPosition) {
             compressedSize = findFrameCompressedSize(src, srcPosition);
-            contentSize = getFrameContentSize(src, srcPosition, (int) compressedSize);
-
-            if (Zstd.isError(contentSize)) {
-                // known error at the moment, but not for getErrorName
-                if (contentSize == -1) {
-                    throw new ZstdException(contentSize, "Content size is unknown");
-                }
-                // otherwise let ZstdException get error message itself
-                throw new ZstdException(contentSize);
-            }
+            contentSize = getKnownFrameContentSize(src, srcPosition, (int) compressedSize);
         }
     }
 }

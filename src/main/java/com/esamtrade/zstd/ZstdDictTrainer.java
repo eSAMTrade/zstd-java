@@ -43,11 +43,11 @@ public class ZstdDictTrainer {
     public synchronized @NotNull ByteBuffer trainSamplesDirect(boolean legacy) throws ZstdException {
         ByteBuffer dictBuffer = ByteBuffer.allocateDirect(dictSize);
         long l = Zstd.trainFromBufferDirect(trainingSamples, copyToIntArray(sampleSizes), dictBuffer, legacy, level);
-        if (Zstd.isError(l)) {
-            dictBuffer.limit(0);
-            throw new ZstdException(l);
+        ZstdException.check(l);
+        if (l == 0) { // the legacy trainer does not call it an error
+            throw new ZstdException(Zstd.errDictionaryCreationFailed(), "Not enough samples for a dictionary");
         }
-        dictBuffer.limit(Long.valueOf(l).intValue());
+        dictBuffer.limit((int) l);
         return dictBuffer;
     }
 

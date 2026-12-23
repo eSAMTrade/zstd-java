@@ -90,9 +90,7 @@ public class ZstdDictCompress extends SharedDictBase {
         }
         init(dict, offset, length, level, type.value());
 
-        if (0 == nativePtr) {
-            throw new IllegalStateException("ZSTD_createCDict failed");
-        }
+        Objects.requireCreated(nativePtr, "ZSTD_createCDict");
         // Ensures that even if ZstdDictCompress is created and published through a race, no thread could observe
         // nativePtr == 0.
         storeFence();
@@ -145,9 +143,7 @@ public class ZstdDictCompress extends SharedDictBase {
             throw new IllegalArgumentException("dict cannot be empty.");
         }
         initDirect(dict, pos, length, level, byReference ? 1 : 0, type.value());
-        if (nativePtr == 0L) {
-           throw new IllegalStateException("ZSTD_createCDict failed");
-        }
+        Objects.requireCreated(nativePtr, "ZSTD_createCDict");
         if (byReference) {
             sharedDict = dict; // ensures the dict is not garbage collected while this object remains.
         }

@@ -13,6 +13,7 @@ abstract class AutoCloseBase implements Closeable {
     private static final int SHARED_LOCK_CLOSED = -1;
 
     private volatile int sharedLock;
+    private volatile boolean closeWhenUnused;
 
     void storeFence() {
         // volatile field write has a storeFence effect. Note: when updated to Java 9+, this method could be replaced
@@ -25,31 +26,40 @@ abstract class AutoCloseBase implements Closeable {
      * the finally block.
      */
     void acquireSharedLock() {
-        while (true) {
-            int sharedLock = this.sharedLock;
-            if (sharedLock < 0) {
-                throw new IllegalStateException("Closed");
-            }
-            if (sharedLock == Integer.MAX_VALUE) {
+        SHARED_LOCK_UPDATER.updateAndGet(this, lock -> {
+            checkNotClosed(lock);
+            if (lock == Integer.MAX_VALUE) {
                 throw new IllegalStateException("Shared lock overflow");
             }
-            if (SHARED_LOCK_UPDATER.compareAndSet(this, sharedLock, sharedLock + 1)) {
-                break;
-            }
-        }
+            return lock + 1;
+        });
     }
 
     void releaseSharedLock() {
-        while (true) {
-            int sharedLock = this.sharedLock;
-            if (sharedLock < 0) {
-                throw new IllegalStateException("Closed");
-            }
-            if (sharedLock == 0) {
+        SHARED_LOCK_UPDATER.updateAndGet(this, lock -> {
+            checkNotClosed(lock);
+            if (lock == 0) {
                 throw new IllegalStateException("Shared lock underflow");
             }
-            if (SHARED_LOCK_UPDATER.compareAndSet(this, sharedLock, sharedLock - 1)) {
-                break;
+            return lock - 1;
+        });
+        if (closeWhenUnused) {
+            closeWhenUnused();
+        }
+    }
+
+    private static void checkNotClosed(int lock) {
+        if (lock == SHARED_LOCK_CLOSED) {
+            throw new IllegalStateException("Closed");
+        }
+    }
+
+    /** Closes this now or, if it is in use, when its last user releases it. */
+    void closeWhenUnused() {
+        synchronized (this) {
+            closeWhenUnused = true;
+            if (SHARED_LOCK_UPDATER.compareAndSet(this, 0, SHARED_LOCK_CLOSED)) {
+                doClose();
             }
         }
     }
@@ -66,7 +76,7 @@ abstract class AutoCloseBase implements Closeable {
                 return;
             }
             if (!SHARED_LOCK_UPDATER.compareAndSet(this, 0, SHARED_LOCK_CLOSED)) {
-                    throw new IllegalStateException("Attempt to close while in use");
+                throw new IllegalStateException("Attempt to close while in use");
             }
             doClose();
         }

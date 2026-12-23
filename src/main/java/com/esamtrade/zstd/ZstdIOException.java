@@ -33,6 +33,14 @@ public class ZstdIOException extends IOException {
         this.code = code;
     }
 
+    /** Returns the result of a Zstd library call, unless it is an error. */
+    static long check(long result) throws ZstdIOException {
+        if (Zstd.isError(result)) {
+            throw new ZstdIOException(result);
+        }
+        return result;
+    }
+
     /**
      * Get the Zstd error code that caused the exception.
      *

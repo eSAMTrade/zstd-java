@@ -148,39 +148,28 @@ public enum Native {
             throw err;
         }
         File tempLib = null;
-        FileOutputStream out = null;
         try {
-            tempLib = File.createTempFile(libname, "." + libExtension(), tempFolder);
-            // try to delete on exit, does not work on Windows
-            tempLib.deleteOnExit();
-            // copy to tempLib
-            out = new FileOutputStream(tempLib);
-            byte[] buf = new byte[4096];
-            while (true) {
-                int read = is.read(buf);
-                if (read == -1) {
-                    break;
+            try (InputStream in = is) {
+                tempLib = File.createTempFile(libname, "." + libExtension(), tempFolder);
+                // try to delete on exit, does not work on Windows
+                tempLib.deleteOnExit();
+                // An error on close counts too: the file could be incomplete.
+                try (FileOutputStream out = new FileOutputStream(tempLib)) {
+                    byte[] buf = new byte[4096];
+                    for (int read = in.read(buf); read != -1; read = in.read(buf)) {
+                        out.write(buf, 0, read);
+                    }
                 }
-                out.write(buf, 0, read);
             }
-            try {
-                out.flush();
-                out.close();
-                out = null;
-            } catch (IOException e) {
-                // ignore
-            }
-            try {
-                loadLibraryFile(tempLib.getAbsolutePath());
-            } catch (UnsatisfiedLinkError e) {
-                // display error in case problem with loading from temp folder
-                UnsatisfiedLinkError err = new UnsatisfiedLinkError(
-                        e.getMessage() + "\n" +
-                        errorMsg);
-                err.setStackTrace(e.getStackTrace());
-                throw err;
-            }
+            loadLibraryFile(tempLib.getAbsolutePath());
             loaded.set(true);
+        } catch (UnsatisfiedLinkError e) {
+            // display error in case problem with loading from temp folder
+            UnsatisfiedLinkError err = new UnsatisfiedLinkError(
+                    e.getMessage() + "\n" +
+                    errorMsg);
+            err.setStackTrace(e.getStackTrace());
+            throw err;
         } catch (IOException e) {
             // IO errors in extracting and writing the shared object in the temp dir
             ExceptionInInitializerError err = new ExceptionInInitializerError(
@@ -188,16 +177,8 @@ public enum Native {
             err.setStackTrace(e.getStackTrace());
             throw err;
         } finally {
-            try {
-                is.close();
-                if (out != null) {
-                    out.close();
-                }
-                if (tempLib != null && tempLib.exists()) {
-                    tempLib.delete();
-                }
-            } catch (IOException e) {
-                // ignore
+            if (tempLib != null) {
+                tempLib.delete(); // works on Unix also while it is loaded
             }
         }
     }

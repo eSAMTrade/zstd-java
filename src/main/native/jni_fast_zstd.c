@@ -6,7 +6,7 @@
 #include <zstd_errors.h>
 #include <stdint.h>
 
-// They can't change in the same VM
+// They can't change in the same VM. Of the class that declares the field: a subclass can have one with the same name.
 static jfieldID compress_dict = 0;
 static jfieldID decompress_dict = 0;
 
@@ -15,6 +15,8 @@ ZSTD_CDict* zstd_java_createCDict(const void* dict, size_t dictSize,
                                   int byReference, int dictContentType, int level);
 ZSTD_DDict* zstd_java_createDDict(const void* dict, size_t dictSize,
                                   int byReference, int dictContentType);
+size_t zstd_java_decompressStream(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, size_t* dstPos,
+                                  const void* src, size_t srcSize, size_t* srcPos);
 
 /*
  * Class:     com_esamtrade_zstd_ZstdDictCompress
@@ -24,7 +26,7 @@ ZSTD_DDict* zstd_java_createDDict(const void* dict, size_t dictSize,
 JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictCompress_init
   (JNIEnv *env, jobject obj, jbyteArray dict, jint dict_offset, jint dict_size, jint level, jint dict_content_type)
 {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictCompress");
     compress_dict = (*env)->GetFieldID(env, clazz, "nativePtr", "J");
     if (NULL == dict) return;
     void *dict_buff = (*env)->GetPrimitiveArrayCritical(env, dict, NULL);
@@ -43,7 +45,7 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictCompress_init
 JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictCompress_initDirect
   (JNIEnv *env, jobject obj, jobject dict, jint dict_offset, jint dict_size, jint level, jint byReference, jint dict_content_type)
 {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictCompress");
     compress_dict = (*env)->GetFieldID(env, clazz, "nativePtr", "J");
     if (NULL == dict) return;
     void *dict_buff = (*env)->GetDirectBufferAddress(env, dict);
@@ -76,7 +78,7 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictCompress_free
 JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictDecompress_init
   (JNIEnv *env, jobject obj, jbyteArray dict, jint dict_offset, jint dict_size, jint dict_content_type)
 {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictDecompress");
     decompress_dict = (*env)->GetFieldID(env, clazz, "nativePtr", "J");
     if (NULL == dict) return;
     void *dict_buff = (*env)->GetPrimitiveArrayCritical(env, dict, NULL);
@@ -97,7 +99,7 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictDecompress_init
 JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictDecompress_initDirect
   (JNIEnv *env, jobject obj, jobject dict, jint dict_offset, jint dict_size, jint byReference, jint dict_content_type)
 {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictDecompress");
     decompress_dict = (*env)->GetFieldID(env, clazz, "nativePtr", "J");
     if (NULL == dict) return;
     void *dict_buff = (*env)->GetDirectBufferAddress(env, dict);
@@ -121,124 +123,6 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdDictDecompress_free
     ZSTD_DDict* ddict = (ZSTD_DDict*)(intptr_t)(*env)->GetLongField(env, obj, decompress_dict);
     if (NULL == ddict) return;
     ZSTD_freeDDict(ddict);
-}
-
-/*
- * Class:     com_esamtrade_zstd_Zstd
- * Method:    decompressFastDict0
- * Signature: ([BI[BIILcom/esamtrade/zstd/ZstdDictDecompress;)J
- */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_decompressFastDict0
-  (JNIEnv *env, jclass obj, jbyteArray dst, jint dst_offset, jbyteArray src, jint src_offset, jint src_length, jobject dict)
-{
-    if (NULL == dict) return -ZSTD_error_dictionary_wrong;
-    ZSTD_DDict* ddict = (ZSTD_DDict*)(intptr_t)(*env)->GetLongField(env, dict, decompress_dict);
-    if (NULL == ddict) return -ZSTD_error_dictionary_wrong;
-    if (NULL == dst) return -ZSTD_error_dstSize_tooSmall;
-    if (NULL == src) return -ZSTD_error_srcSize_wrong;
-    if (0 > dst_offset) return -ZSTD_error_dstSize_tooSmall;
-    if (0 > src_offset) return -ZSTD_error_srcSize_wrong;
-    if (0 > src_length) return -ZSTD_error_srcSize_wrong;
-
-    size_t size = -ZSTD_error_memory_allocation;
-    jsize dst_size = (*env)->GetArrayLength(env, dst);
-    jsize src_size = (*env)->GetArrayLength(env, src);
-    if (dst_offset > dst_size) return -ZSTD_error_dstSize_tooSmall;
-    if (src_length > src_size - src_offset) return -ZSTD_error_srcSize_wrong;
-    dst_size -= dst_offset;
-    void *dst_buff = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
-    if (dst_buff == NULL) goto E1;
-    void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
-    if (src_buff == NULL) goto E2;
-    ZSTD_DCtx* dctx = ZSTD_createDCtx();
-    size = ZSTD_decompress_usingDDict(dctx, ((char *)dst_buff) + dst_offset, (size_t) dst_size, ((char *)src_buff) + src_offset, (size_t) src_length, ddict);
-    ZSTD_freeDCtx(dctx);
-    (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
-E2: (*env)->ReleasePrimitiveArrayCritical(env, dst, dst_buff, 0);
-E1: return size;
-}
-
-/*
- * Class:     com_esamtrade_zstd_Zstd
- * Method:    compressFastDict0
- * Signature: ([BI[BIILcom/esamtrade/zstd/ZstdDictCompress;)J
- */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_compressFastDict0
-  (JNIEnv *env, jclass obj, jbyteArray dst, jint dst_offset, jbyteArray src, jint src_offset, jint src_length, jobject dict) {
-    if (NULL == dict) return -ZSTD_error_dictionary_wrong;
-    ZSTD_CDict* cdict = (ZSTD_CDict*)(intptr_t)(*env)->GetLongField(env, dict, compress_dict);
-    if (NULL == cdict) return -ZSTD_error_dictionary_wrong;
-    if (NULL == dst) return -ZSTD_error_dstSize_tooSmall;
-    if (NULL == src) return -ZSTD_error_srcSize_wrong;
-    if (0 > dst_offset) return -ZSTD_error_dstSize_tooSmall;
-    if (0 > src_offset) return -ZSTD_error_srcSize_wrong;
-    if (0 > src_length) return -ZSTD_error_srcSize_wrong;
-
-
-    size_t size = -ZSTD_error_memory_allocation;
-    jsize dst_size = (*env)->GetArrayLength(env, dst);
-    jsize src_size = (*env)->GetArrayLength(env, src);
-    if (dst_offset > dst_size) return -ZSTD_error_dstSize_tooSmall;
-    if (src_length > src_size - src_offset) return -ZSTD_error_srcSize_wrong;
-    dst_size -= dst_offset;
-    void *dst_buff = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
-    if (dst_buff == NULL) goto E1;
-    void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
-    if (src_buff == NULL) goto E2;
-    ZSTD_CCtx* ctx = ZSTD_createCCtx();
-    size = ZSTD_compress_usingCDict(ctx, ((char *)dst_buff) + dst_offset, (size_t) dst_size, ((char *)src_buff) + src_offset, (size_t) src_length, cdict);
-    ZSTD_freeCCtx(ctx);
-    (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
-E2: (*env)->ReleasePrimitiveArrayCritical(env, dst, dst_buff, 0);
-E1: return size;
-}
-
-/*
- * Class:     com_esamtrade_zstd_Zstd
- * Method:    compressDirectByteBufferFastDict0
- */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_compressDirectByteBufferFastDict0
-  (JNIEnv *env, jclass obj, jobject dst, jint dst_offset, jint dst_size, jobject src, jint src_offset, jint src_size, jobject dict) {
-    if (NULL == dict) return -ZSTD_error_dictionary_wrong;
-    ZSTD_CDict* cdict = (ZSTD_CDict*)(intptr_t)(*env)->GetLongField(env, dict, compress_dict);
-    if (NULL == cdict) return -ZSTD_error_dictionary_wrong;
-    if (NULL == dst) return -ZSTD_error_dstSize_tooSmall;
-    if (NULL == src) return -ZSTD_error_srcSize_wrong;
-    if (0 > dst_offset) return -ZSTD_error_dstSize_tooSmall;
-    if (0 > src_offset) return -ZSTD_error_srcSize_wrong;
-    if (0 > src_size) return -ZSTD_error_srcSize_wrong;
-    size_t size = -ZSTD_error_memory_allocation;
-    char *dst_buff = (char*)(*env)->GetDirectBufferAddress(env, dst);
-    char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    ZSTD_CCtx* ctx = ZSTD_createCCtx();
-    size = ZSTD_compress_usingCDict(ctx, dst_buff + dst_offset, (size_t) dst_size, src_buff + src_offset, (size_t) src_size, cdict);
-    ZSTD_freeCCtx(ctx);
-    return size;
-}
-
-/*
- * Class:     com_esamtrade_zstd_Zstd
- * Method:    decompressDirectByteBufferFastDict0
- */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_decompressDirectByteBufferFastDict0
-  (JNIEnv *env, jclass obj, jobject dst, jint dst_offset, jint dst_size, jobject src, jint src_offset, jint src_size, jobject dict)
-{
-    if (NULL == dict) return -ZSTD_error_dictionary_wrong;
-    ZSTD_DDict* ddict = (ZSTD_DDict*)(intptr_t)(*env)->GetLongField(env, dict, decompress_dict);
-    if (NULL == ddict) return -ZSTD_error_dictionary_wrong;
-    if (NULL == dst) return -ZSTD_error_dstSize_tooSmall;
-    if (NULL == src) return -ZSTD_error_srcSize_wrong;
-    if (0 > dst_offset) return -ZSTD_error_dstSize_tooSmall;
-    if (0 > src_offset) return -ZSTD_error_srcSize_wrong;
-    if (0 > src_size) return -ZSTD_error_srcSize_wrong;
-
-    size_t size = -ZSTD_error_memory_allocation;
-    char *dst_buff = (char*)(*env)->GetDirectBufferAddress(env, dst);
-    char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    ZSTD_DCtx* dctx = ZSTD_createDCtx();
-    size = ZSTD_decompress_usingDDict(dctx, dst_buff + dst_offset, (size_t) dst_size, src_buff + src_offset, (size_t) src_size, ddict);
-    ZSTD_freeDCtx(dctx);
-    return size;
 }
 
 /* ================ ZstCompressCtx ============================ */
@@ -282,37 +166,37 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setLevel0
 /*
  * Class:     com_esamtrade_zstd_ZstdCompressCtx
  * Method:    setChecksum0
- * Signature: (JI)V
+ * Signature: (JZ)J
  */
-JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setChecksum0
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setChecksum0
   (JNIEnv *env, jclass clazz, jlong ptr, jboolean checksumFlag)
 {
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)(intptr_t) ptr;
-    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, (checksumFlag == JNI_TRUE));
+    return ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, (checksumFlag == JNI_TRUE));
 }
 
 /*
  * Class:     com_esamtrade_zstd_ZstdCompressCtx
  * Method:    setContentSize0
- * Signature: (JI)V
+ * Signature: (JZ)J
  */
-JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setContentSize0
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setContentSize0
   (JNIEnv *env, jclass clazz, jlong ptr, jboolean contentSizeFlag)
 {
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)(intptr_t) ptr;
-    ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, (contentSizeFlag == JNI_TRUE));
+    return ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, (contentSizeFlag == JNI_TRUE));
 }
 
 /*
  * Class:     com_esamtrade_zstd_ZstdCompressCtx
  * Method:    setDictID0
- * Signature: (JI)V
+ * Signature: (JZ)J
  */
-JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setDictID0
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_setDictID0
   (JNIEnv *env, jclass clazz, jlong ptr, jboolean dictIDFlag)
 {
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)(intptr_t) ptr;
-    ZSTD_CCtx_setParameter(cctx, ZSTD_c_dictIDFlag, (dictIDFlag == JNI_TRUE));
+    return ZSTD_CCtx_setParameter(cctx, ZSTD_c_dictIDFlag, (dictIDFlag == JNI_TRUE));
 }
 
 /*
@@ -447,9 +331,9 @@ static size_t compress_direct_buffer_stream
     if (src_size > src_cap) return -ZSTD_error_srcSize_wrong;
 
     void *dst_buff = (*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     void *src_buff = (*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
 
     return compress_buffer_stream(ptr, dst_buff, dst_offset, dst_size, src_buff, src_offset, src_size, end_op);
 }
@@ -467,7 +351,7 @@ static size_t compress_byte_array_to_direct_buffer_stream
     if (!is_valid_array_stream_buffer(env, src, src_array_offset, src_size)) return -ZSTD_error_srcSize_wrong;
 
     void *dst_buff = (*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) return -ZSTD_error_memory_allocation;
 
@@ -490,7 +374,7 @@ static size_t compress_direct_buffer_to_byte_array_stream
     if (src_size > src_cap) return -ZSTD_error_srcSize_wrong;
 
     void *src_buff = (*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
     void *dst_buff = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
     if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
 
@@ -574,6 +458,14 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_compressByteArra
     return encode_compress_stream_result(result, dst_offset, src_offset);
 }
 
+/* An error leaves the context inside a frame, where it refuses most settings: hence the second reset. */
+static size_t compress_one_shot(ZSTD_CCtx *cctx, void *dst, size_t dst_size, const void *src, size_t src_size) {
+    ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+    size_t size = ZSTD_compress2(cctx, dst, dst_size, src, src_size);
+    if (ZSTD_isError(size)) ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+    return size;
+}
+
 /*
  * Class:     com_esamtrade_zstd_ZstdCompressCtx
  * Method:    compressDirectByteBuffer0
@@ -595,12 +487,11 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_compressDirectBy
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)(intptr_t) ptr;
 
     char *dst_buff = (char*)(*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
 
-    ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
-    return ZSTD_compress2(cctx, dst_buff + dst_offset, (size_t) dst_size, src_buff + src_offset, (size_t) src_size);
+    return compress_one_shot(cctx, dst_buff + dst_offset, (size_t) dst_size, src_buff + src_offset, (size_t) src_size);
 }
 
 /*
@@ -627,9 +518,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdCompressCtx_compressByteArra
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) goto E2;
 
-    ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
-
-    size = ZSTD_compress2(cctx, ((char *)dst_buff) + dst_offset, (size_t) dst_size, ((char *)src_buff) + src_offset, (size_t) src_size);
+    size = compress_one_shot(cctx, ((char *)dst_buff) + dst_offset, (size_t) dst_size, ((char *)src_buff) + src_offset, (size_t) src_size);
     (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
 E2: (*env)->ReleasePrimitiveArrayCritical(env, dst, dst_buff, 0);
 E1: return size;
@@ -715,20 +604,12 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDecompressCtx_reset0
 
 static size_t decompress_buffer_stream
   (jlong ptr, void *dst, jint *dst_offset, jint dst_size, const void *src, jint *src_offset, jint src_size) {
-    ZSTD_outBuffer out;
-    out.pos = *dst_offset;
-    out.size = dst_size;
-    out.dst = dst;
-
-    ZSTD_inBuffer in;
-    in.pos = *src_offset;
-    in.size = src_size;
-    in.src = src;
-
+    size_t dst_pos = *dst_offset;
+    size_t src_pos = *src_offset;
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)(intptr_t)ptr;
-    size_t result = ZSTD_decompressStream(dctx, &out, &in);
-    *dst_offset = out.pos;
-    *src_offset = in.pos;
+    size_t result = zstd_java_decompressStream(dctx, dst, dst_size, &dst_pos, src, src_size, &src_pos);
+    *dst_offset = dst_pos;
+    *src_offset = src_pos;
     return result;
 }
 
@@ -748,9 +629,9 @@ static size_t decompress_direct_buffer_stream
     if (src_size > src_cap) return -ZSTD_error_srcSize_wrong;
 
     void *dst_buff = (*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     void *src_buff = (*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
 
     return decompress_buffer_stream(ptr, dst_buff, dst_offset, dst_size, src_buff, src_offset, src_size);
 }
@@ -768,7 +649,7 @@ static size_t decompress_byte_array_to_direct_buffer_stream
     if (!is_valid_array_stream_buffer(env, src, src_array_offset, src_size)) return -ZSTD_error_srcSize_wrong;
 
     void *dst_buff = (*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) return -ZSTD_error_memory_allocation;
 
@@ -791,7 +672,7 @@ static size_t decompress_direct_buffer_to_byte_array_stream
     if (src_size > src_cap) return -ZSTD_error_srcSize_wrong;
 
     void *src_buff = (*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
     void *dst_buff = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
     if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
 
@@ -899,9 +780,9 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDecompressCtx_decompressDire
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)(intptr_t)ptr;
 
     char *dst_buff = (char*)(*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
 
     ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
     return ZSTD_decompressDCtx(dctx, dst_buff + dst_offset, (size_t) dst_size, src_buff + src_offset, (size_t) src_size);
@@ -962,7 +843,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDecompressCtx_decompressByte
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)(intptr_t)ptr;
 
     char *dst_buff = (char*)(*env)->GetDirectBufferAddress(env, dst);
-    if (dst_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (dst_buff == NULL && dst_size > 0) return -ZSTD_error_memory_allocation;
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) goto E1;
 
@@ -996,7 +877,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDecompressCtx_decompressDire
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)(intptr_t)ptr;
 
     char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) return -ZSTD_error_memory_allocation;
+    if (src_buff == NULL && src_size > 0) return -ZSTD_error_memory_allocation;
     void *dst_buff = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
     if (dst_buff == NULL) goto E1;
 

@@ -27,7 +27,7 @@ public class Zstd {
         } catch (NumberFormatException e) {
             configuredMax = 512L * 1024L * 1024L;
         }
-        MAX_DECOMPRESS_SIZE = configuredMax;
+        MAX_DECOMPRESS_SIZE = Math.min(configuredMax, Integer.MAX_VALUE); // of a byte array
     }
 
     /**
@@ -659,9 +659,7 @@ public class Zstd {
         }
 
         long size = findFrameCompressedSize0(src, srcPosition, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
+        ZstdException.check(size);
 
         return size;
     }
@@ -701,6 +699,9 @@ public class Zstd {
      *         negative if there is an error decoding the frame header
      */
     public static long findFrameCompressedSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return findDirectByteBufferFrameCompressedSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -723,8 +724,8 @@ public class Zstd {
      * @param srcSize length of the compressed data inside the src buffer
      * @param magicless whether the buffer contains a magicless frame
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition, int srcSize, boolean magicless) {
         if (srcPosition < 0 || srcPosition >= src.length) {
@@ -770,8 +771,8 @@ public class Zstd {
      * @param srcPosition offset of the compressed data inside the src buffer
      * @param srcSize length of the compressed data inside the src buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition, int srcSize) {
         return getFrameContentSize(src, srcPosition, srcSize, false);
@@ -799,8 +800,8 @@ public class Zstd {
      * @param src the compressed buffer
      * @param srcPosition offset of the compressed data inside the src buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src, int srcPosition) {
         return getFrameContentSize(src, srcPosition, src.length - srcPosition);
@@ -826,8 +827,8 @@ public class Zstd {
      *
      * @param src the compressed buffer
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known,
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(byte @NotNull [] src) {
         return getFrameContentSize(src, 0);
@@ -870,8 +871,8 @@ public class Zstd {
      * @param srcSize length of the compressed data inside the src buffe
      * @param magicless whether the buffer contains a magicless frame
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static native long getDirectByteBufferFrameContentSize(@NotNull ByteBuffer src, int srcPosition, int srcSize, boolean magicless);
 
@@ -898,8 +899,8 @@ public class Zstd {
      * @param srcPosition offset of the compressed data inside the src buffer
      * @param srcSize length of the compressed data inside the src buffe
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getDirectByteBufferFrameContentSize(@NotNull ByteBuffer src, int srcPosition, int srcSize) {
         return getDirectByteBufferFrameContentSize(src, srcPosition, srcSize, false);
@@ -1027,6 +1028,9 @@ public class Zstd {
         Objects.requireNonNull(samples, "samples");
         Objects.requireNonNull(sampleSizes, "sampleSizes");
         Objects.requireNonNull(dictBuffer, "dictBuffer");
+        if (dictBuffer.isReadOnly()) {
+            throw new IllegalArgumentException("dictBuffer must be writable");
+        }
         if (sampleSizes.length <= 10) {
             throw new ZstdException(Zstd.errGeneric(), "nb of samples too low");
         }
@@ -1055,12 +1059,20 @@ public class Zstd {
     public static native long getDictIdFromFrame(byte @NotNull [] src);
 
     /**
-     * Get DictId from a compressed ByteBuffer frame
+     * Get DictId of a compressed frame that is at the start of a direct buffer, whatever the position and the
+     * limit of the buffer are. For a frame somewhere else use a {@link ByteBuffer#slice()}.
      *
      * @param src compressed frame
      * @return DictId or 0 if not available
      */
-    public static native long getDictIdFromFrameBuffer(@NotNull ByteBuffer src);
+    public static long getDictIdFromFrameBuffer(@NotNull ByteBuffer src) {
+        if (!src.isDirect()) {
+            throw new IllegalArgumentException("src must be a direct buffer");
+        }
+        return getDictIdFromFrameBuffer0(src);
+    }
+
+    private static native long getDictIdFromFrameBuffer0(@NotNull ByteBuffer src);
 
     /**
      * Get DictId of a dictionary
@@ -1079,15 +1091,10 @@ public class Zstd {
      * @return DictId or 0 if not available
      */
     public static long getDictIdFromDictDirect(@NotNull ByteBuffer dict) {
-        int pos = dict.position();
-        int length = dict.limit() - pos;
         if (!dict.isDirect()) {
             throw new IllegalArgumentException("dict must be a direct buffer");
         }
-        if (length < 0) {
-            throw new IllegalArgumentException("dict cannot be empty.");
-        }
-        return getDictIdFromDictDirect(dict, pos, length);
+        return getDictIdFromDictDirect(dict, dict.position(), dict.remaining());
     }
 
     /* Stub methods for backward comatibility
@@ -1216,32 +1223,6 @@ public class Zstd {
         } finally {
             ctx.close();
         }
-
-        /*
-
-        if (!srcBuf.isDirect()) {
-            throw new IllegalArgumentException("srcBuf must be a direct buffer");
-        }
-
-        if (!dstBuf.isDirect()) {
-            throw new IllegalArgumentException("dstBuf must be a direct buffer");
-        }
-
-        long size = compressDirectByteBuffer(dstBuf, // compress into dstBuf
-                dstBuf.position(),                   // write compressed data starting at offset position()
-                dstBuf.limit() - dstBuf.position(),  // write no more than limit() - position() bytes
-                srcBuf,                              // read data to compress from srcBuf
-                srcBuf.position(),                   // start reading at position()
-                srcBuf.limit() - srcBuf.position(),  // read limit() - position() bytes
-                level,                               // use this compression level
-                checksumFlag);                       // enable or disable checksum based on this flag
-        if (isError(size)) {
-            throw new ZstdException(size);
-        }
-        srcBuf.position(srcBuf.limit());
-        dstBuf.position(dstBuf.position() + (int) size);
-        return (int) size;
-        */
     }
 
     public static int compress(@NotNull ByteBuffer dstBuf, @NotNull ByteBuffer srcBuf, int level) {
@@ -1465,17 +1446,8 @@ public class Zstd {
 
         int srcPosition = 0;
         int decompressedPosition = 0;
-        for (int i = 0; i < frames.size(); i++) {
-            FrameData frameInfo = frames.get(i);
-            long size = decompressByteArray(decompressedData, decompressedPosition, (int) frameInfo.contentSize, src, srcPosition, (int) frameInfo.compressedSize);
-            if (Zstd.isError(size)) {
-                throw new ZstdException(size, String.format("error %s while decompressing %d frame", Zstd.getErrorName(size), i));
-            }
-
-            if (size != frameInfo.contentSize) {
-                throw new IllegalStateException("decompressed size mismatch");
-            }
-
+        for (FrameData frameInfo : frames) {
+            decompressByteArray(decompressedData, decompressedPosition, (int) frameInfo.contentSize, src, srcPosition, (int) frameInfo.compressedSize);
             srcPosition += (int) frameInfo.compressedSize;
             decompressedPosition += (int) frameInfo.contentSize;
         }
@@ -1492,12 +1464,6 @@ public class Zstd {
             FrameData frameData = new FrameData(src, srcPosition);
 
             frames.add(frameData);
-            if (frameData.compressedSize > src.length - srcPosition) {
-                throw new RuntimeException("Invalid compressed size");
-            }
-            if (frameData.contentSize < 0) {
-                throw new RuntimeException("Frame content size is invalid");
-            }
             if (frameData.contentSize > MAX_DECOMPRESS_SIZE) {
                 throw new RuntimeException("Frame content size is too large");
             }
@@ -1540,18 +1506,7 @@ public class Zstd {
      */
     public static byte @NotNull [] decompressFrame(byte @NotNull [] src, int srcOffset) {
         int compressedSize = (int) findFrameCompressedSize(src, srcOffset);
-        long contentSize = getFrameContentSize(src, srcOffset, compressedSize);
-        if (Zstd.isError(contentSize)) {
-            // known error at the moment, but not for getErrorName
-            if (contentSize == -1) {
-                throw new ZstdException(contentSize, "Content size is unknown");
-            }
-            // otherwise let ZstdException get error message itself
-            throw new ZstdException(contentSize);
-        }
-        if (contentSize < 0) {
-            throw new RuntimeException("Frame content size is invalid");
-        }
+        long contentSize = getKnownFrameContentSize(src, srcOffset, compressedSize);
         if (contentSize > MAX_DECOMPRESS_SIZE) {
             throw new RuntimeException("Frame content size is too large");
         }
@@ -1700,6 +1655,9 @@ public class Zstd {
      */
     @Deprecated
     public static long decompressedSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return decompressedDirectByteBufferSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -1710,10 +1668,13 @@ public class Zstd {
      *               compressed data whose decompressed size is being queried, and that the limit() of this buffer marks its
      *               end.
      * @return the number of bytes of the original buffer
-     *         0 if the original size is not known
-     *         negative if there is an error decoding the frame header
+     *         -1 if the original size is not known,
+     *         -2 if there is an error decoding the frame header
      */
     public static long getFrameContentSize(@NotNull ByteBuffer srcBuf) {
+        if (!srcBuf.isDirect()) {
+            throw new IllegalArgumentException("srcBuf must be a direct buffer");
+        }
         return getDirectByteBufferFrameContentSize(srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
     }
 
@@ -1837,22 +1798,22 @@ public class Zstd {
         return buffer;
     }
 
+    /** Of a frame whose compressed size was found, so its header is valid. */
+    private static long getKnownFrameContentSize(byte @NotNull [] src, int srcPosition, int compressedSize) {
+        long contentSize = getFrameContentSize(src, srcPosition, compressedSize);
+        if (contentSize < 0) {
+            throw new ZstdException(contentSize, "Content size is unknown");
+        }
+        return contentSize;
+    }
+
     private static class FrameData {
         final long contentSize;
         final long compressedSize;
 
         FrameData(byte @NotNull [] src, int srcPosition) {
             compressedSize = findFrameCompressedSize(src, srcPosition);
-            contentSize = getFrameContentSize(src, srcPosition, (int) compressedSize);
-
-            if (Zstd.isError(contentSize)) {
-                // known error at the moment, but not for getErrorName
-                if (contentSize == -1) {
-                    throw new ZstdException(contentSize, "Content size is unknown");
-                }
-                // otherwise let ZstdException get error message itself
-                throw new ZstdException(contentSize);
-            }
+            contentSize = getKnownFrameContentSize(src, srcPosition, (int) compressedSize);
         }
     }
 }

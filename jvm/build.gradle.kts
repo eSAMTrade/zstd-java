@@ -35,6 +35,12 @@ sourceSets {
     }
 }
 
+// Tests of what only the FFM implementation has. They run with the JUnit tests of the packaged jar.
+val ffmTest: SourceSet = sourceSets.create("ffmTest") {
+    java.setSrcDirs(listOf(rootProject.file("src/test/java22")))
+    resources.setSrcDirs(emptyList<File>())
+}
+
 dependencies {
     compileOnly(libs.jetbrains.annotations)
     testImplementation(libs.scala.library)
@@ -63,6 +69,14 @@ val compileFfm = tasks.register<JavaCompile>("compileFfm") {
     destinationDirectory = layout.buildDirectory.dir("classes/java/ffm")
     options.release = ffmRelease
     options.compilerArgs.add("-Xlint:unchecked")
+    onlyIf("JDK $ffmRelease+") { hasFfm }
+}
+
+tasks.named<JavaCompile>("compileFfmTestJava") {
+    options.release = ffmRelease
+    // The FFM classes come before the ones that they replace.
+    classpath = files(compileFfm, tasks.compileJava, sourceSets.test.get().output.classesDirs) +
+        sourceSets.test.get().compileClasspath
     onlyIf("JDK $ffmRelease+") { hasFfm }
 }
 
@@ -107,7 +121,8 @@ val compileNative = tasks.register<NativeBuild>("compileNative") {
     targetOs = nativeOs
     targetArch = nativeArch
     compiler = providers.environmentVariable("CC").orElse("gcc")
-    jdkHome = System.getProperty("java.home")
+    // The JDK with the JNI headers
+    jdkHome = providers.gradleProperty("jniHome").filter { it.isNotBlank() }.orElse(System.getProperty("java.home"))
     library = nativeRoot.map { it.file(libraryPath(nativeOs, nativeArch)) }
 }
 
@@ -271,6 +286,14 @@ tasks.assemble {
 
 // ---------------------------------------------------------------- tests
 
+val testJavaHome = providers.gradleProperty("testJavaHome").orNull
+val testRelease = testJavaHome?.let { home ->
+    val line = file("$home/release").readLines().first { it.startsWith("JAVA_VERSION=") }
+    line.substringAfter('"').removePrefix("1.").substringBefore('.').substringBefore('"').toInt()
+} ?: JavaVersion.current().majorVersion.toInt()
+// Gradle wants the file to exist, and on Windows that is java.exe.
+val testJava = testJavaHome?.let { "$it/bin/java" + if (hostOs == "win") ".exe" else "" }
+
 /** Runs the ScalaTest suite in its own JVM; -PtestJavaHome picks which one. */
 fun registerSuite(name: String, what: String, mainClasses: Any, vararg jvmOptions: String) =
     tasks.register<JavaExec>(name) {
@@ -282,13 +305,8 @@ fun registerSuite(name: String, what: String, mainClasses: Any, vararg jvmOption
         classpath = files(mainClasses, testClasses, configurations.testRuntimeClasspath)
         mainClass = "org.scalatest.tools.Runner"
         workingDir = rootDir
-        val testJavaHome = providers.gradleProperty("testJavaHome").orNull
-        if (testJavaHome != null) executable("$testJavaHome/bin/java")
-        val release = testJavaHome?.let { home ->
-            val line = file("$home/release").readLines().first { it.startsWith("JAVA_VERSION=") }
-            line.substringAfter('"').removePrefix("1.").substringBefore('.').substringBefore('"').toInt()
-        } ?: JavaVersion.current().majorVersion.toInt()
-        if (release >= ffmRelease) jvmArgs("--enable-native-access=ALL-UNNAMED")
+        if (testJava != null) executable(testJava)
+        if (testRelease >= ffmRelease) jvmArgs("--enable-native-access=ALL-UNNAMED")
         jvmArgs(*jvmOptions)
         // ScalaTest takes a space separated runpath, and succeeds when it finds nothing to run:
         // hence the JUnit XML report, checked below.
@@ -325,13 +343,8 @@ fun Test.junitSuite(mainClasses: Any) {
     useJUnitPlatform()
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = files(mainClasses, testClassesDirs, configurations.testRuntimeClasspath)
-    val testJavaHome = providers.gradleProperty("testJavaHome").orNull
-    if (testJavaHome != null) executable = "$testJavaHome/bin/java"
-    val release = testJavaHome?.let { home ->
-        val line = file("$home/release").readLines().first { it.startsWith("JAVA_VERSION=") }
-        line.substringAfter('"').removePrefix("1.").substringBefore('.').substringBefore('"').toInt()
-    } ?: JavaVersion.current().majorVersion.toInt()
-    if (release >= ffmRelease) jvmArgs("--enable-native-access=ALL-UNNAMED")
+    if (testJava != null) executable = testJava
+    if (testRelease >= ffmRelease) jvmArgs("--enable-native-access=ALL-UNNAMED")
     testLogging { events("failed") }
 }
 
@@ -343,6 +356,10 @@ tasks.test {
 val packagedJUnit = tasks.register<Test>("packagedJUnit") {
     description = "JUnit tests of the packaged jar (FFM on JDK 22+)"
     junitSuite(tasks.jar)
+    if (testRelease >= ffmRelease) {
+        testClassesDirs += ffmTest.output.classesDirs
+        classpath += ffmTest.output.classesDirs
+    }
 }
 val packagedJUnitJni = tasks.register<Test>("packagedJUnitJni") {
     description = "JUnit tests of the packaged jar with Multi-Release off (JNI)"
@@ -359,18 +376,59 @@ tasks.check {
 jacoco {
     toolVersion = "0.8.14"
     applyTo(scalaTest.get())
+    applyTo(packagedTest.get())
+}
+listOf(scalaTest, tasks.test, packagedTest, packagedJUnit).forEach {
+    it.configure { extensions.configure<JacocoTaskExtension> { isEnabled = testJavaHome == null } }
 }
 
-tasks.register<JacocoReport>("coverage") {
-    group = "verification"
-    executionData(scalaTest.get(), tasks.test.get())
-    classDirectories.from(tasks.compileJava)
-    sourceDirectories.from(sourceSets.main.get().java.srcDirs)
-    reports {
-        xml.required = true
-        html.required = true
+/** The Java code of one of the two implementations, all of which the tests have to run. */
+fun registerCoverage(name: String, classes: Any, sources: Any, vararg tests: TaskProvider<*>) {
+    // Without data JaCoCo's tasks are skipped, or use that of an older run: neither may pass.
+    val data = tasks.register("${name}Data") {
+        dependsOn(*tests)
+        doLast {
+            if (testJavaHome != null) throw GradleException(
+                "Coverage is not measured with -PtestJavaHome: run $name without it")
+            val missing = tests.map { it.get() }
+                .filterNot { it.extensions.getByType<JacocoTaskExtension>().destinationFile!!.isFile }
+            if (missing.isNotEmpty()) throw GradleException(
+                "No coverage data from ${missing.joinToString { it.path }}")
+        }
     }
-    dependsOn(tasks.test)
+    val verify = tasks.register<JacocoCoverageVerification>("${name}Verification") {
+        tests.forEach { executionData(it.get()) }
+        classDirectories.from(classes)
+        violationRules.rule {
+            listOf("LINE", "BRANCH").forEach { what ->
+                limit {
+                    counter = what
+                    minimum = BigDecimal.ONE
+                }
+            }
+        }
+        dependsOn(data)
+    }
+    tasks.register<JacocoReport>(name) {
+        group = "verification"
+        description = "Reports the coverage by tests, and fails if a line or a branch has none"
+        tests.forEach { executionData(it.get()) }
+        classDirectories.from(classes)
+        sourceDirectories.from(sources)
+        reports {
+            xml.required = true
+            html.required = true
+        }
+        dependsOn(data)
+    }
+    verify { mustRunAfter(name) }
+    tasks.named(name) { finalizedBy(verify) }
+}
+
+registerCoverage("coverage", tasks.compileJava, sourceSets.main.get().java.srcDirs, scalaTest, tasks.test)
+if (hasFfm) {
+    registerCoverage("coverageFfm", compileFfm.map { it.destinationDirectory }, rootProject.file("src/main/java22"),
+        packagedTest, packagedJUnit)
 }
 
 // ---------------------------------------------------------------- publishing (see PUBLISHING.md)

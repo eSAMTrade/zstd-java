@@ -29,10 +29,7 @@ public class ZstdDecompressCtx implements Closeable {
      * One such context is required for each thread - put this in a ThreadLocal.
      */
     public ZstdDecompressCtx() {
-        nativePtr = init();
-        if (0 == nativePtr) {
-            throw new IllegalStateException("ZSTD_createDeCompressCtx failed");
-        }
+        nativePtr = Objects.requireCreated(init(), "ZSTD_createDCtx");
     }
 
     @Override
@@ -54,14 +51,16 @@ public class ZstdDecompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdDecompressCtx setMagicless(boolean magiclessFlag) {
         ensureOpen();
-        Zstd.setDecompressionMagicless(nativePtr, magiclessFlag);
+        ZstdException.check(Zstd.setDecompressionMagicless(nativePtr, magiclessFlag));
         return this;
     }
 
     /**
-     * Set the maximum window size the decompressor accepts, as a power of 2.
-     * Frames that need a larger window are rejected instead of decoded, which
-     * bounds the memory a frame header can make the decompressor allocate.
+     * Set the maximum window size the decompressor accepts, as a power of 2, which
+     * bounds the memory that a frame header can make it allocate. So it rejects a frame
+     * with a larger window only if it needs memory for the window: for the streaming methods,
+     * unless one call has all of the frame and room for all of its content.
+     * The other methods decompress directly into the destination, whatever the window is.
      * Cleared by {@link #reset()}.
      *
      * @param windowLogMax Maximum window size, expressed as power of 2,
@@ -70,10 +69,7 @@ public class ZstdDecompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdDecompressCtx setLongMax(int windowLogMax) {
         ensureOpen();
-        long result = Zstd.setDecompressionLongMax(nativePtr, windowLogMax);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setDecompressionLongMax(nativePtr, windowLogMax));
         return this;
     }
 
@@ -126,9 +122,7 @@ public class ZstdDecompressCtx implements Closeable {
         java.util.Objects.requireNonNull(type, "type");
         ensureOpen();
         long result = loadDDict0(nativePtr, dict, type.value());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(result);
         if (decompression_dict != null) {
             decompression_dict.releaseSharedLock();
             decompression_dict = null;
@@ -145,9 +139,7 @@ public class ZstdDecompressCtx implements Closeable {
     public synchronized void reset() {
         ensureOpen();
         long result = reset0(nativePtr);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(result);
         if (decompression_dict != null) {
             decompression_dict.releaseSharedLock();
             decompression_dict = null;
@@ -176,9 +168,6 @@ public class ZstdDecompressCtx implements Closeable {
         ensureOpen();
         if (dst.isReadOnly()) {
             throw new IllegalArgumentException("dst must be writable");
-        }
-        if (!dst.isDirect() && !dst.hasArray()) {
-            throw new IllegalArgumentException("dst must be a direct or array-backed buffer");
         }
         if (!src.isDirect() && !src.hasArray()) {
             throw new IllegalArgumentException("src must be a direct or array-backed buffer");
@@ -223,6 +212,9 @@ public class ZstdDecompressCtx implements Closeable {
      */
     public synchronized boolean decompressDirectByteBufferStream(@NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
         ensureOpen();
+        if (dst.isReadOnly()) {
+            throw new IllegalArgumentException("dst must be writable");
+        }
         long result = decompressDirectByteBufferStream0(nativePtr, dst, dst.position(), dst.limit(), src, src.position(), src.limit());
         return updateStreamPositions(result, dst, src);
     }
@@ -269,16 +261,14 @@ public class ZstdDecompressCtx implements Closeable {
         if (!dstBuff.isDirect()) {
             throw new IllegalArgumentException("dstBuff must be a direct buffer");
         }
+        if (dstBuff.isReadOnly()) {
+            throw new IllegalArgumentException("dstBuff must be writable");
+        }
         Objects.checkFromIndexSize(srcOffset, srcSize, srcBuff.limit());
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.limit());
 
         long size = decompressDirectByteBuffer0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -303,12 +293,7 @@ public class ZstdDecompressCtx implements Closeable {
 
         ensureOpen();
         long size = decompressByteArray0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -318,6 +303,9 @@ public class ZstdDecompressCtx implements Closeable {
         if (!dstBuff.isDirect()) {
             throw new IllegalArgumentException("dstBuff must be a direct buffer");
         }
+        if (dstBuff.isReadOnly()) {
+            throw new IllegalArgumentException("dstBuff must be writable");
+        }
 
         Objects.checkFromIndexSize(srcOffset, srcSize, srcBuff.length);
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.limit());
@@ -325,12 +313,7 @@ public class ZstdDecompressCtx implements Closeable {
         ensureOpen();
 
         long size = decompressByteArrayToDirectByteBuffer0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -347,12 +330,7 @@ public class ZstdDecompressCtx implements Closeable {
         ensureOpen();
 
         long size = decompressDirectByteBufferToByteArray0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -418,6 +396,7 @@ public class ZstdDecompressCtx implements Closeable {
         ByteBuffer dstBuf = ByteBuffer.allocateDirect(originalSize);
         int size = decompressDirectByteBuffer(dstBuf, 0, originalSize, srcBuf, srcBuf.position(), srcBuf.limit() - srcBuf.position());
         srcBuf.position(srcBuf.limit());
+        dstBuf.limit(size);
         // Since we allocated the buffer ourselves, we know it cannot be used to hold any further decompressed data,
         // so leave the position at zero where the caller surely wants it, ready to read
         return dstBuf;

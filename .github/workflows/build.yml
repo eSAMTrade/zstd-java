@@ -103,7 +103,8 @@ jobs:
             old_jdk_arch: x64
             jdk_arch: x64
             tasks: ':jvm:check'
-          # JEP 479 removed the 32-bit port: build with a 64-bit JDK, test on JDK 11 x86
+          # JEP 479 removed the 32-bit port: build with a 64-bit JDK, but with the JNI headers of
+          # JDK 11 x86, and test on that
           - arch: x86
             runner: windows-latest
             msystem: MINGW32
@@ -129,6 +130,9 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
     steps:
+      # Git for Windows would check out CRLF line ends, which the MSYS2 shell cannot run in gradlew.
+      - run: git config --global core.autocrlf false
+        shell: pwsh
       - uses: actions/checkout@v7
         with: { submodules: true }
       - uses: msys2/setup-msys2@v2
@@ -149,9 +153,9 @@ jobs:
           distribution: zulu
           java-version: 25
           architecture: ${{ matrix.jdk_arch }}
-      - run: ./gradlew ${{ matrix.tasks }} -PtargetArch=${{ matrix.arch }}
+      - run: ./gradlew ${{ matrix.tasks }} -PtargetArch=${{ matrix.arch }} -PjniHome='${{ matrix.arch == 'x86' && steps.oldjdk.outputs.path || '' }}'
       - name: Test on JDK ${{ matrix.old_jdk }}
-        run: ./gradlew :jvm:packagedTest -PtargetArch=${{ matrix.arch }} -PtestJavaHome='${{ steps.oldjdk.outputs.path }}'
+        run: ./gradlew :jvm:packagedTest -PtargetArch=${{ matrix.arch }} -PjniHome='${{ matrix.arch == 'x86' && steps.oldjdk.outputs.path || '' }}' -PtestJavaHome='${{ steps.oldjdk.outputs.path }}'
       - uses: actions/upload-artifact@v7
         with:
           name: native-win-${{ matrix.arch }}
@@ -188,6 +192,9 @@ jobs:
           name: native-linux-main
           path: jvm/build/native
       - run: ./gradlew :jvm:check -PskipNative
+      - name: Every line and branch has a test
+        if: matrix.runner == 'ubuntu-24.04'
+        run: ./gradlew :jvm:coverage :jvm:coverageFfm -PskipNative
       - name: Test on JDK 11
         run: ./gradlew :jvm:packagedTest -PskipNative -PtestJavaHome="${{ steps.jdk11.outputs.path }}"
       - name: Test on JDK 26

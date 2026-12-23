@@ -15,6 +15,9 @@ public class ZstdCompressCtx implements Closeable {
         Native.load();
     }
 
+    /** ZSTD_WINDOWLOG_LIMIT_DEFAULT: the largest window that a decompressor accepts by default. */
+    private static final int MAX_DEFAULT_WINDOW_LOG = 27;
+
     private long nativePtr = 0;
 
     @Nullable
@@ -25,6 +28,9 @@ public class ZstdCompressCtx implements Closeable {
 
     private long seqprod_state = 0;
 
+    /** A compress*Stream call started a frame and none ended it. */
+    private boolean inFrame = false;
+
     private static native long init();
 
     private static native void free(long ptr);
@@ -34,10 +40,7 @@ public class ZstdCompressCtx implements Closeable {
      * One such context is required for each thread - put this in a ThreadLocal.
      */
     public ZstdCompressCtx() {
-        nativePtr = init();
-        if (0 == nativePtr) {
-            throw new IllegalStateException("ZSTD_createCompressCtx failed");
-        }
+        nativePtr = Objects.requireCreated(init(), "ZSTD_createCCtx");
     }
 
     @Override
@@ -82,7 +85,7 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setMagicless(boolean magiclessFlag) {
         ensureOpen();
-        Zstd.setCompressionMagicless(nativePtr, magiclessFlag);
+        ZstdException.check(Zstd.setCompressionMagicless(nativePtr, magiclessFlag));
         return this;
     }
 
@@ -93,109 +96,79 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setChecksum(boolean checksumFlag) {
         ensureOpen();
-        setChecksum0(nativePtr, checksumFlag);
+        ZstdException.check(setChecksum0(nativePtr, checksumFlag));
         return this;
     }
-    private static native void setChecksum0(long ptr, boolean checksumFlag);
+    private static native long setChecksum0(long ptr, boolean checksumFlag);
 
 
     @NotNull
     public synchronized ZstdCompressCtx setWorkers(int workers) {
         ensureOpen();
-        long result = Zstd.setCompressionWorkers(nativePtr, workers);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionWorkers(nativePtr, workers));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setOverlapLog(int overlapLog) {
         ensureOpen();
-        long result = Zstd.setCompressionOverlapLog(nativePtr, overlapLog);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionOverlapLog(nativePtr, overlapLog));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setJobSize(int jobSize) {
         ensureOpen();
-        long result = Zstd.setCompressionJobSize(nativePtr, jobSize);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionJobSize(nativePtr, jobSize));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setTargetLength(int targetLength) {
         ensureOpen();
-        long result = Zstd.setCompressionTargetLength(nativePtr, targetLength);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionTargetLength(nativePtr, targetLength));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setMinMatch(int minMatch) {
         ensureOpen();
-        long result = Zstd.setCompressionMinMatch(nativePtr, minMatch);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionMinMatch(nativePtr, minMatch));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setSearchLog(int searchLog) {
         ensureOpen();
-        long result = Zstd.setCompressionSearchLog(nativePtr, searchLog);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionSearchLog(nativePtr, searchLog));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setChainLog(int chainLog) {
         ensureOpen();
-        long result = Zstd.setCompressionChainLog(nativePtr, chainLog);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionChainLog(nativePtr, chainLog));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setHashLog(int hashLog) {
         ensureOpen();
-        long result = Zstd.setCompressionHashLog(nativePtr, hashLog);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionHashLog(nativePtr, hashLog));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setWindowLog(int windowLog) {
         ensureOpen();
-        long result = Zstd.setCompressionWindowLog(nativePtr, windowLog);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionWindowLog(nativePtr, windowLog));
         return this;
     }
 
     @NotNull
     public synchronized ZstdCompressCtx setStrategy(int strategy) {
         ensureOpen();
-        long result = Zstd.setCompressionStrategy(nativePtr, strategy);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setCompressionStrategy(nativePtr, strategy));
         return this;
     }
 
@@ -206,10 +179,10 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setContentSize(boolean contentSizeFlag) {
         ensureOpen();
-        setContentSize0(nativePtr, contentSizeFlag);
+        ZstdException.check(setContentSize0(nativePtr, contentSizeFlag));
         return this;
     }
-    private static native void setContentSize0(long ptr, boolean contentSizeFlag);
+    private static native long setContentSize0(long ptr, boolean contentSizeFlag);
 
     /**
      * Enable or disable dictID
@@ -218,52 +191,63 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setDictID(boolean dictIDFlag) {
         ensureOpen();
-        setDictID0(nativePtr, dictIDFlag);
+        ZstdException.check(setDictID0(nativePtr, dictIDFlag));
         return this;
     }
-    private static native void setDictID0(long ptr, boolean dictIDFlag);
+    private static native long setDictID0(long ptr, boolean dictIDFlag);
 
     /**
      * Enable or disable LongDistanceMatching and set the window size
      * @param windowLog Maximum allowed back-reference distance, expressed as power of 2.
      *                  This will set a memory budget for streaming decompression,
      *                  with larger values requiring more memory and typically compressing more.
-     *                  Must be clamped between 10 and 32/64 but values greater than 27 may not
-     *                  be decompressable in all context as they require more memory.
-     *                  0 disables LDM.
+     *                  From 10 to {@link Zstd#windowLogMax()}. With values greater than 27 a stream needs more memory
+     *                  to decompress, and accepts that only if it is told to, for example with
+     *                  {@link ZstdDecompressCtx#setLongMax}. Anything below 10 disables LDM.
+     * @throws ZstdException if it is greater than {@link Zstd#windowLogMax()}
      */
     @NotNull
     public synchronized ZstdCompressCtx setLong(int windowLog) {
         ensureOpen();
-        Zstd.setCompressionLong(nativePtr, windowLog);
+        if (windowLog > MAX_DEFAULT_WINDOW_LOG) { // setCompressionLong is for streams, and disables LDM for these
+            setWindowLog(windowLog);
+            setEnableLongDistanceMatching(Zstd.ParamSwitch.ENABLE);
+        } else {
+            ZstdException.check(Zstd.setCompressionLong(nativePtr, windowLog));
+        }
         return this;
     }
 
     /**
-     * Register an external sequence producer
-     * @param producer the user-defined {@link SequenceProducer} to register.
+     * Register an external sequence producer. If that fails, the previous one stays.
+     * @param producer the user-defined {@link SequenceProducer} to register, or null for none.
+     * @throws ZstdException inside a frame, after a compress*Stream call that did not end it
      */
     @NotNull
     public synchronized ZstdCompressCtx registerSequenceProducer(@Nullable SequenceProducer producer) {
         ensureOpen();
-        try {
-            if (this.seqprod != null) {
-                this.seqprod.freeState(seqprod_state);
-                this.seqprod = null;
-            }
-
-            if (producer == null) {
-                Zstd.registerSequenceProducer(nativePtr, 0, 0);
-            } else {
-                seqprod_state = producer.createState();
-                Zstd.registerSequenceProducer(nativePtr, seqprod_state, producer.getFunctionPointer());
-                this.seqprod = producer;
-            }
-        } catch (Exception e) {
-            this.seqprod = null;
-            Zstd.registerSequenceProducer(nativePtr, 0, 0);
-            throw e;
+        if (inFrame) {
+            // zstd would use the previous one until the end of the frame, but its state is freed here
+            throw new ZstdException(Zstd.errStageWrong(), "The sequence producer cannot change inside a frame");
         }
+        long state = 0;
+        long function = 0;
+        if (producer != null) {
+            state = producer.createState();
+            try {
+                function = producer.getFunctionPointer();
+            } catch (Throwable e) {
+                producer.freeState(state);
+                throw e;
+            }
+        }
+        Zstd.registerSequenceProducer(nativePtr, state, function);
+        // Only now nothing uses the previous one.
+        if (seqprod != null) {
+            seqprod.freeState(seqprod_state);
+        }
+        seqprod = producer;
+        seqprod_state = state;
         return this;
     }
 
@@ -275,10 +259,7 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setSequenceProducerFallback(boolean fallbackFlag) {
         ensureOpen();
-        long result = Zstd.setSequenceProducerFallback(nativePtr, fallbackFlag);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setSequenceProducerFallback(nativePtr, fallbackFlag));
         return this;
     }
 
@@ -290,10 +271,7 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setSearchForExternalRepcodes(@NotNull Zstd.ParamSwitch searchRepcodes) {
         ensureOpen();
-        long result = Zstd.setSearchForExternalRepcodes(nativePtr, searchRepcodes.getValue());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setSearchForExternalRepcodes(nativePtr, searchRepcodes.getValue()));
         return this;
     }
 
@@ -305,10 +283,7 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setValidateSequences(@NotNull Zstd.ParamSwitch validateSequences) {
         ensureOpen();
-        long result = Zstd.setValidateSequences(nativePtr, validateSequences.getValue());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setValidateSequences(nativePtr, validateSequences.getValue()));
         return this;
     }
 
@@ -319,10 +294,7 @@ public class ZstdCompressCtx implements Closeable {
     @NotNull
     public synchronized ZstdCompressCtx setEnableLongDistanceMatching(@NotNull Zstd.ParamSwitch enableLDM) {
         ensureOpen();
-        long result = Zstd.setEnableLongDistanceMatching(nativePtr, enableLDM.getValue());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(Zstd.setEnableLongDistanceMatching(nativePtr, enableLDM.getValue()));
         return this;
     }
 
@@ -382,9 +354,7 @@ public class ZstdCompressCtx implements Closeable {
         java.util.Objects.requireNonNull(type, "type");
         ensureOpen();
         long result = loadCDict0(nativePtr, dict, type.value());
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(result);
         if (compression_dict != null) {
             compression_dict.releaseSharedLock();
             compression_dict = null;
@@ -412,13 +382,12 @@ public class ZstdCompressCtx implements Closeable {
     public synchronized void reset() {
         ensureOpen();
         long result = reset0(nativePtr);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(result);
         if (compression_dict != null) {
             compression_dict.releaseSharedLock();
             compression_dict = null;
         }
+        inFrame = false;
     }
     private static native long reset0(long ptr);
 
@@ -428,14 +397,12 @@ public class ZstdCompressCtx implements Closeable {
      * the pledged size is stored in the header of the output stream, allowing decompressors to know
      * how much uncompressed data to expect.
      *
-     * Attempting to compress more or less than the pledged size will result in an error.
+     * Attempting to compress more or less than the pledged size will result in an error, unless all of it is
+     * compressed in one call with {@link EndDirective#END}: then the size is known, and the pledged one is ignored.
      */
     public synchronized void setPledgedSrcSize(long srcSize) {
         ensureOpen();
-        long result = setPledgedSrcSize0(nativePtr, srcSize);
-        if (Zstd.isError(result)) {
-            throw new ZstdException(result);
-        }
+        ZstdException.check(setPledgedSrcSize0(nativePtr, srcSize));
     }
     private static native long setPledgedSrcSize0(long ptr, long srcSize);
 
@@ -454,9 +421,6 @@ public class ZstdCompressCtx implements Closeable {
         ensureOpen();
         if (dst.isReadOnly()) {
             throw new IllegalArgumentException("dst must be writable");
-        }
-        if (!dst.isDirect() && !dst.hasArray()) {
-            throw new IllegalArgumentException("dst must be a direct or array-backed buffer");
         }
         if (!src.isDirect() && !src.hasArray()) {
             throw new IllegalArgumentException("src must be a direct or array-backed buffer");
@@ -478,7 +442,7 @@ public class ZstdCompressCtx implements Closeable {
             result = compressByteArrayStream0(nativePtr, dst.array(), dst.arrayOffset(), dst.position(), dst.limit(),
                     src.array(), src.arrayOffset(), src.position(), src.limit(), endOp.value());
         }
-        return updateStreamPositions(result, dst, src);
+        return updateStreamPositions(result, dst, src, endOp);
     }
 
     private static native long compressByteArrayToDirectByteBufferStream0(long ptr, @NotNull ByteBuffer dst,
@@ -502,8 +466,18 @@ public class ZstdCompressCtx implements Closeable {
      */
     public synchronized boolean compressDirectByteBufferStream(@NotNull ByteBuffer dst, @NotNull ByteBuffer src, @NotNull EndDirective endOp) {
         ensureOpen();
+        if (dst.isReadOnly()) {
+            throw new IllegalArgumentException("dst must be writable");
+        }
+        // Here, not in the native code: after a call of that the context can be inside a frame.
+        if (!dst.isDirect()) {
+            throw streamError(Zstd.errDstSizeTooSmall());
+        }
+        if (!src.isDirect()) {
+            throw streamError(Zstd.errSrcSizeWrong());
+        }
         long result = compressDirectByteBufferStream0(nativePtr, dst, dst.position(), dst.limit(), src, src.position(), src.limit(), endOp.value());
-        return updateStreamPositions(result, dst, src);
+        return updateStreamPositions(result, dst, src, endOp);
     }
 
     /**
@@ -516,14 +490,21 @@ public class ZstdCompressCtx implements Closeable {
     private static native long compressDirectByteBufferStream0(long ptr, @NotNull ByteBuffer dst, int dstOffset, int dstSize,
             @NotNull ByteBuffer src, int srcOffset, int srcSize, int endOp);
 
-    private static boolean updateStreamPositions(long result, @NotNull ByteBuffer dst, @NotNull ByteBuffer src) {
+    private boolean updateStreamPositions(long result, @NotNull ByteBuffer dst, @NotNull ByteBuffer src, @NotNull EndDirective endOp) {
+        inFrame = true; // also after an error, until reset
         if ((result & 0x80000000L) != 0) {
-            long code = -(result & 0xFF);
-            throw new ZstdException(code, Zstd.getErrorName(code));
+            throw streamError(result & 0xFF);
         }
         src.position((int)(result & 0x7FFFFFFF));
         dst.position((int)(result >>> 32) & 0x7FFFFFFF);
-        return (result >>> 63) == 1;
+        boolean flushed = (result >>> 63) == 1;
+        inFrame = !flushed || endOp != EndDirective.END;
+        return flushed;
+    }
+
+    /** The streaming methods give the code of an error as a negative number. */
+    private static @NotNull ZstdException streamError(long code) {
+        return new ZstdException(-code, Zstd.getErrorName(-code));
     }
 
     /**
@@ -550,16 +531,15 @@ public class ZstdCompressCtx implements Closeable {
         if (!dstBuff.isDirect()) {
             throw new IllegalArgumentException("dstBuff must be a direct buffer");
         }
+        if (dstBuff.isReadOnly()) {
+            throw new IllegalArgumentException("dstBuff must be writable");
+        }
         Objects.checkFromIndexSize(srcOffset, srcSize, srcBuff.limit());
         Objects.checkFromIndexSize(dstOffset, dstSize, dstBuff.limit());
 
         long size = compressDirectByteBuffer0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        inFrame = false; // these reset the session
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -586,12 +566,8 @@ public class ZstdCompressCtx implements Closeable {
 
         ensureOpen();
         long size = compressByteArray0(nativePtr, dstBuff, dstOffset, dstSize, srcBuff, srcOffset, srcSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdException(size);
-        }
-        if (size > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Output size is greater than MAX_INT");
-        }
+        inFrame = false; // these reset the session
+        ZstdException.check(size);
         return (int) size;
     }
 
@@ -642,14 +618,11 @@ public class ZstdCompressCtx implements Closeable {
      */
     @NotNull
     public ByteBuffer compress(@NotNull ByteBuffer srcBuf) throws ZstdException {
-        long maxDstSize = Zstd.compressBound((long)(srcBuf.limit() - srcBuf.position()));
-        if (maxDstSize > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Max output size is greater than MAX_INT");
-        }
-        ByteBuffer dstBuf = ByteBuffer.allocateDirect((int) maxDstSize);
+        int maxDstSize = maxCompressedSize(srcBuf.remaining());
+        ByteBuffer dstBuf = ByteBuffer.allocateDirect(maxDstSize);
         int size = compressDirectByteBuffer(dstBuf,    // compress into dstBuf
                   0,                                   // starting at offset 0
-                  (int) maxDstSize,                    // writing no more than maxDstSize
+                  maxDstSize,                          // writing no more than maxDstSize
                   srcBuf,                              // read data to be compressed from srcBuf
                   srcBuf.position(),                   // start reading at offset position()
                   srcBuf.limit() - srcBuf.position()   // read limit() - position() bytes
@@ -668,12 +641,16 @@ public class ZstdCompressCtx implements Closeable {
     }
 
     public byte @NotNull [] compress(byte @NotNull [] src) {
-        long maxDstSize = Zstd.compressBound(src.length);
-        if (maxDstSize > Integer.MAX_VALUE) {
-            throw new ZstdException(Zstd.errGeneric(), "Max output size is greater than MAX_INT");
-        }
-        byte[] dst = new byte[(int) maxDstSize];
+        byte[] dst = new byte[maxCompressedSize(src.length)];
         int size = compressByteArray(dst, 0, dst.length, src, 0, src.length);
         return Arrays.copyOfRange(dst, 0, size);
+    }
+
+    static int maxCompressedSize(int size) {
+        long max = Zstd.compressBound(size);
+        if (max > Integer.MAX_VALUE) {
+            throw new ZstdException(Zstd.errGeneric(), "Max output size is greater than MAX_INT");
+        }
+        return (int) max;
     }
 }

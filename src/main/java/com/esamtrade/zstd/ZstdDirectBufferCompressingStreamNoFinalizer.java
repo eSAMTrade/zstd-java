@@ -30,12 +30,19 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
     }
 
     public ZstdDirectBufferCompressingStreamNoFinalizer(@NotNull ByteBuffer target, int level) throws IOException {
+        this.target = checkTarget(target);
+        this.level = level;
+        stream = Objects.requireCreated(createCStream(), "ZSTD_createCStream");
+    }
+
+    private static @NotNull ByteBuffer checkTarget(@NotNull ByteBuffer target) {
         if (!target.isDirect()) {
             throw new IllegalArgumentException("Target buffer should be a direct buffer");
         }
-        this.target = target;
-        this.level = level;
-        stream = createCStream();
+        if (target.isReadOnly()) {
+            throw new IllegalArgumentException("Target buffer should be writable");
+        }
+        return target;
     }
 
     public static int recommendedOutputBufferSize() { return (int)recommendedCOutSize(); }
@@ -60,23 +67,33 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
     private native long endStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize);
 
     public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(byte @NotNull [] dict) {
-        if (initialized) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
+        checkCanSetDict();
         this.dict = dict;
-        this.fastDict = null;
+        releaseFastDict();
         return this;
     }
 
-    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) {
+    private void checkCanSetDict() {
+        if (closed) {
+            throw new IllegalStateException("Stream closed");
+        }
         if (initialized) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        this.dict = null;
-        dict.acquireSharedLock();
-        if (this.fastDict != null) {
-            this.fastDict.releaseSharedLock();
+    }
+
+    private void releaseFastDict() {
+        if (fastDict != null) {
+            fastDict.releaseSharedLock();
+            fastDict = null;
         }
+    }
+
+    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) {
+        checkCanSetDict();
+        dict.acquireSharedLock();
+        this.dict = null;
+        releaseFastDict();
         this.fastDict = dict;
         return this;
     }
@@ -98,35 +115,32 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
             } else {
                 result = initCStream(stream, level);
             }
-            if (Zstd.isError(result)) {
-                throw new ZstdIOException(result);
-            }
+            ZstdIOException.check(result);
             initialized = true;
         }
         while (source.hasRemaining()) {
-            ByteBuffer target = this.target;
-            if (target == null || closed) {
-                throw new IOException("Stream closed");
-            }
             if (!target.hasRemaining()) {
-                target = flushBuffer(target);
-                this.target = target;
-                if (closed) {
-                    throw new IOException("Stream closed");
-                }
-                if (!target.isDirect()) {
-                    throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                }
-                if (!target.hasRemaining()) {
-                    throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                }
+                flushTarget(true);
             }
             long result = compressDirectByteBuffer(stream, target, target.position(), target.remaining(), source, source.position(), source.remaining());
-            if (Zstd.isError(result)) {
-                throw new ZstdIOException(result);
-            }
+            ZstdIOException.check(result);
             target.position(target.position() + produced);
             source.position(source.position() + consumed);
+        }
+    }
+
+    /** Hands the target over to flushBuffer, which can also close this stream, and takes the next one. */
+    private void flushTarget(boolean moreToWrite) throws IOException {
+        ByteBuffer next = flushBuffer(target);
+        if (closed) {
+            if (moreToWrite) {
+                throw new IOException("Stream closed");
+            }
+            return;
+        }
+        target = checkTarget(next);
+        if (moreToWrite && !target.hasRemaining()) {
+            throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
         }
     }
 
@@ -138,24 +152,10 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
         if (initialized) {
             long needed;
             do {
-                ByteBuffer target = this.target;
-                if (target == null || closed) {
-                    throw new IOException("Stream closed");
-                }
                 needed = flushStream(stream, target, target.position(), target.remaining());
-                if (Zstd.isError(needed)) {
-                    throw new ZstdIOException(needed);
-                }
+                ZstdIOException.check(needed);
                 target.position(target.position() + produced);
-                target = flushBuffer(target);
-                this.target = target;
-                if (!target.isDirect()) {
-                    throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                }
-                if (needed > 0 && !target.hasRemaining()) {
-                    // don't check on the first iteration of the loop
-                    throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                }
+                flushTarget(needed > 0);
             }
             while (needed > 0);
         }
@@ -168,23 +168,10 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
                 if (initialized) {
                     long needed;
                     do {
-                        ByteBuffer target = this.target;
-                        if (target == null || closed) {
-                            throw new IOException("Stream closed");
-                        }
                         needed = endStream(stream, target, target.position(), target.remaining());
-                        if (Zstd.isError(needed)) {
-                            throw new ZstdIOException(needed);
-                        }
+                        ZstdIOException.check(needed);
                         target.position(target.position() + produced);
-                        target = flushBuffer(target);
-                        this.target = target;
-                        if (!target.isDirect()) {
-                            throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                        }
-                        if (needed > 0 && !target.hasRemaining()) {
-                            throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                        }
+                        flushTarget(needed > 0);
                     } while (needed > 0);
                 }
             }
@@ -195,10 +182,7 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
                 closed = true;
                 initialized = false;
                 target = null; // help GC with realizing the buffer can be released
-                if (fastDict != null) {
-                    fastDict.releaseSharedLock();
-                }
-                fastDict = null;
+                releaseFastDict();
                 dict = null;
             }
         }

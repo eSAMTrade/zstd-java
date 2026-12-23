@@ -14,13 +14,22 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
     protected boolean closed = false;
     private boolean finishedFrame = false;
     private boolean streamEnd = false;
+    /** libzstd gives up after as many calls without progress, but not before it has read a whole frame header. */
+    private static final int MAX_READS_WITHOUT_PROGRESS = 16;
+    private int readsWithoutProgress;
+    /** ZSTD_error_noForwardProgress_destFull and _inputEmpty, for calls that had nothing to do. The stream can go on after these. */
+    private static final int ERROR_NO_ROOM = 80;
+    private static final int ERROR_NO_INPUT = 82;
+    /** Any other error, which every read has to give from then on. */
+    private @Nullable ZstdIOException error;
+    private boolean inFrame = false;
     // Keep reference to the active dict so it is not garbage collected
     private @Nullable ZstdDictDecompress active_dict;
     /**
      * This field is set by the native call to represent the number of bytes consumed from {@link #source} buffer.
      * <p>
-     * Package-private, not private, so the JDK 22+ subclasses can set it themselves - they have no native code to
-     * do it for them. Not {@code protected}, which would make it public API of this class.
+     * Package-private, not private, so the JDK 22+ subclasses can set it themselves, for the calls that have no
+     * native code to do it. Not {@code protected}, which would make it public API of this class.
      */
     int consumed;
     /**
@@ -48,7 +57,7 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
      * @return false if all data is processed and no more data is available from the {@link #source}
      */
     public boolean hasRemaining() {
-        return this.source != null && !closed && !streamEnd && (this.source.hasRemaining() || !finishedFrame);
+        return this.source != null && !streamEnd && (this.source.hasRemaining() || !finishedFrame);
     }
 
     public synchronized @NotNull BaseZstdBufferDecompressingStreamNoFinalizer setDict(byte @NotNull [] dict) throws IOException {
@@ -56,9 +65,10 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
         if (closed) {
             throw new IOException("Stream closed");
         }
-        long size = Zstd.loadDictDecompress(stream, dict, dict.length);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
+        ZstdIOException.check(Zstd.loadDictDecompress(stream, dict, dict.length));
+        if (active_dict != null) {
+            active_dict.releaseSharedLock();
+            active_dict = null;
         }
         return this;
     }
@@ -84,7 +94,8 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
     /**
      * Set the value of zstd parameter <code>ZSTD_d_windowLogMax</code>.
      *
-     * @param windowLogMax window size in bytes
+     * @param windowLogMax maximum window size, expressed as power of 2. It is about the memory for a window, so a frame
+     *                     that can be decompressed without one, directly into the target buffer, is not refused.
      * @return this instance of {@link BaseZstdBufferDecompressingStreamNoFinalizer}
      * @throws ZstdIOException if there is an error while setting the configuration natively.
      *
@@ -94,10 +105,7 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
         if (closed) {
             throw new IOException("Stream closed");
         }
-        long size = Zstd.setDecompressionLongMax(stream, windowLogMax);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setDecompressionLongMax(stream, windowLogMax));
         return this;
     }
 
@@ -111,6 +119,9 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
         if (streamEnd) {
             return 0;
         }
+        if (error != null) {
+            throw error;
+        }
 
         ByteBuffer source = this.source;
         if (source == null) {
@@ -118,7 +129,11 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
         }
         long remaining = decompressStream(stream, target, target.position(), target.remaining(), source, source.position(), source.remaining());
         if (Zstd.isError(remaining)) {
-            throw new ZstdIOException(remaining);
+            ZstdIOException e = new ZstdIOException(remaining);
+            if (e.getErrorCode() != ERROR_NO_ROOM && e.getErrorCode() != ERROR_NO_INPUT) {
+                error = e;
+            }
+            throw e;
         }
 
         source.position(source.position() + consumed);
@@ -126,6 +141,9 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
 
         if (!source.hasRemaining()) {
             source = refill(source);
+            if (closed) {
+                return produced; // and nothing remains
+            }
             this.source = source;
             if (!isDirectBufferRequired && source.isDirect()) {
                 throw new IllegalArgumentException("Source buffer should be a non-direct buffer");
@@ -136,9 +154,19 @@ public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Cl
         }
 
         finishedFrame = remaining == 0;
+        inFrame = !finishedFrame && (inFrame || consumed > 0);
         if (finishedFrame) {
             // nothing left, so at end of the stream
             streamEnd = !source.hasRemaining();
+        }
+
+        if (consumed > 0 || produced > 0 || source.hasRemaining() || !target.hasRemaining()) {
+            readsWithoutProgress = 0;
+        } else if (++readsWithoutProgress == MAX_READS_WITHOUT_PROGRESS) {
+            if (inFrame) {
+                throw new ZstdIOException(Zstd.errCorruptionDetected(), "Truncated source");
+            }
+            streamEnd = true;
         }
 
         return produced;

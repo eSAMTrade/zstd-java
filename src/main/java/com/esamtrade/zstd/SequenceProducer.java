@@ -9,6 +9,9 @@ public interface SequenceProducer {
   /**
    * Returns a pointer to the sequence producer function. This method is called
    * once in {@link ZstdCompressCtx#registerSequenceProducer(SequenceProducer)}.
+   * The function can call Java code (as an upcall stub, for example) only on JDK 22+,
+   * or if all that is compressed with it is in direct buffers: JNI does not allow that
+   * while it holds an array.
    * @return A function pointer of type {@code ZSTD_sequenceProducer_F *}
    */
   public long getFunctionPointer();

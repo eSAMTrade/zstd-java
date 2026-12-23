@@ -7,40 +7,9 @@
 #include <stdint.h>
 
 
-/*
- * Private shim for JNI <-> ZSTD
- */
-static size_t JNI_ZSTD_compress(void* dst, size_t dstCapacity,
-                          const void* src, size_t srcSize,
-                                int compressionLevel,
-                                jboolean checksumFlag) {
-
-    ZSTD_CCtx* const cctx = ZSTD_createCCtx();
-
-    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, compressionLevel);
-    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, (checksumFlag == JNI_TRUE));
-
-    size_t const size = ZSTD_compress2(cctx, dst, dstCapacity, src, srcSize);
-
-    ZSTD_freeCCtx(cctx);
-    return size;
-}
-
-/*
- * Helper for determining decompressed size
- */
-static size_t JNI_ZSTD_decompressedSize(const void* buf, size_t bufSize, jboolean magicless) {
-    if (magicless) {
-        ZSTD_frameHeader frameHeader;
-        if (ZSTD_getFrameHeader_advanced(&frameHeader, buf, bufSize, ZSTD_f_zstd1_magicless) != 0) {
-            return 0;
-        }
-        // note that skippable frames must have a magic number, so we don't need to consider that here
-        return frameHeader.frameContentSize;
-    }
-
-    return ZSTD_getFrameContentSize(buf, bufSize);
-}
+/* Defined in ffm_zstd.c, which FFM calls directly. */
+unsigned long long zstd_java_decompressedSize(const void* buf, size_t bufSize, int magicless);
+size_t zstd_java_compress(void* dst, size_t dstCapacity, const void* src, size_t srcSize, int level, int checksum);
 
 /*
  * Class:     com_esamtrade_zstd_Zstd
@@ -49,7 +18,7 @@ static size_t JNI_ZSTD_decompressedSize(const void* buf, size_t bufSize, jboolea
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_compressUnsafe
   (JNIEnv *env, jclass obj, jlong dst_buf_ptr, jlong dst_size, jlong src_buf_ptr, jlong src_size, jint level, jboolean checksumFlag) {
-    return JNI_ZSTD_compress((void *)(intptr_t) dst_buf_ptr, (size_t) dst_size, (void *)(intptr_t) src_buf_ptr, (size_t) src_size, (int) level, checksumFlag);
+    return zstd_java_compress((void *)(intptr_t) dst_buf_ptr, (size_t) dst_size, (void *)(intptr_t) src_buf_ptr, (size_t) src_size, (int) level, checksumFlag == JNI_TRUE);
 }
 
 /*
@@ -69,12 +38,12 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_decompressUnsafe
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_decompressedSize0
   (JNIEnv *env, jclass obj, jbyteArray src, jint offset, jint limit, jboolean magicless) {
-    size_t size = -ZSTD_error_memory_allocation;
+    jlong size = -ZSTD_error_memory_allocation;
     jsize src_len = (*env)->GetArrayLength(env, src);
     if (offset < 0 || limit < 0 || offset > src_len - limit) return 0;
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) goto E1;
-    size = JNI_ZSTD_decompressedSize(((char *) src_buff) + offset, (size_t) limit, magicless);
+    size = (jlong) zstd_java_decompressedSize(((char *) src_buff) + offset, (size_t) limit, magicless);
     (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
     if (size <= 0) return 0;
 E1: return size;
@@ -87,12 +56,12 @@ E1: return size;
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_getFrameContentSize0
   (JNIEnv *env, jclass obj, jbyteArray src, jint offset, jint limit, jboolean magicless) {
-    size_t size = -ZSTD_error_memory_allocation;
+    jlong size = -ZSTD_error_memory_allocation;
     jsize src_len = (*env)->GetArrayLength(env, src);
     if (offset < 0 || limit < 0 || offset > src_len - limit) return -ZSTD_error_GENERIC;
     void *src_buff = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) goto E1;
-    size = JNI_ZSTD_decompressedSize(((char *) src_buff) + offset, (size_t) limit, magicless);
+    size = (jlong) zstd_java_decompressedSize(((char *) src_buff) + offset, (size_t) limit, magicless);
     (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
 E1: return size;
 }
@@ -122,11 +91,12 @@ E1: return size;
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_findDirectByteBufferFrameCompressedSize
   (JNIEnv *env, jclass obj, jobject src_buf, jint src_offset, jint src_size) {
     size_t size = -ZSTD_error_memory_allocation;
+    if (src_buf == NULL) return -ZSTD_error_GENERIC;
     jsize src_cap = (*env)->GetDirectBufferCapacity(env, src_buf);
     if (src_offset < 0 || src_size < 0 || src_offset > src_cap - src_size)
         return -ZSTD_error_GENERIC;
     char *src_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, src_buf);
-    if (src_buf_ptr == NULL) goto E1;
+    if (src_buf_ptr == NULL && src_size > 0) goto E1;
     size = ZSTD_findFrameCompressedSize(src_buf_ptr + src_offset, (size_t) src_size);
 E1: return size;
 }
@@ -150,18 +120,13 @@ E1: return (jlong) dict_id;
 
 /*
  * Class:     com_esamtrade_zstd_Zstd
- * Method:    getDictIdFromFrameBuffer
- * Signature: ([B)J
+ * Method:    getDictIdFromFrameBuffer0
+ * Signature: (Ljava/nio/ByteBuffer;)J
  */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_getDictIdFromFrameBuffer
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_getDictIdFromFrameBuffer0
   (JNIEnv *env, jclass obj, jobject src) {
-    unsigned dict_id = 0;
-    jsize src_size = (*env)->GetDirectBufferCapacity(env, src);
-    if (src_size == 0) goto E1;
-    char *src_buff = (char*)(*env)->GetDirectBufferAddress(env, src);
-    if (src_buff == NULL) goto E1;
-    dict_id = ZSTD_getDictID_fromFrame(src_buff, (size_t) src_size);
-E1: return (jlong) dict_id;
+    jlong src_size = (*env)->GetDirectBufferCapacity(env, src);
+    return (jlong) ZSTD_getDictID_fromFrame((*env)->GetDirectBufferAddress(env, src), (size_t) src_size);
 }
 
 /*
@@ -204,13 +169,14 @@ E1: return (jlong) dict_id;
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_decompressedDirectByteBufferSize
   (JNIEnv *env, jclass obj, jobject src_buf, jint src_offset, jint src_size, jboolean magicless) {
-    size_t size = -ZSTD_error_memory_allocation;
+    jlong size = -ZSTD_error_memory_allocation;
+    if (src_buf == NULL) return -ZSTD_error_GENERIC;
     jsize src_cap = (*env)->GetDirectBufferCapacity(env, src_buf);
     if (src_offset < 0 || src_size < 0 || src_offset > src_cap - src_size)
         return -ZSTD_error_GENERIC;
     char *src_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, src_buf);
-    if (src_buf_ptr == NULL) goto E1;
-    size = JNI_ZSTD_decompressedSize(src_buf_ptr + src_offset, (size_t) src_size, magicless);
+    if (src_buf_ptr == NULL && src_size > 0) goto E1;
+    size = (jlong) zstd_java_decompressedSize(src_buf_ptr + src_offset, (size_t) src_size, magicless);
     if (size <= 0) return 0;
 E1: return size;
 }
@@ -222,13 +188,14 @@ E1: return size;
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_getDirectByteBufferFrameContentSize
   (JNIEnv *env, jclass obj, jobject src_buf, jint src_offset, jint src_size, jboolean magicless) {
-    size_t size = -ZSTD_error_memory_allocation;
+    jlong size = -ZSTD_error_memory_allocation;
+    if (src_buf == NULL) return -ZSTD_error_GENERIC;
     jsize src_cap = (*env)->GetDirectBufferCapacity(env, src_buf);
     if (src_offset < 0 || src_size < 0 || src_offset > src_cap - src_size)
         return -ZSTD_error_GENERIC;
     char *src_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, src_buf);
-    if (src_buf_ptr == NULL) goto E1;
-    size = JNI_ZSTD_decompressedSize(src_buf_ptr + src_offset, (size_t) src_size, magicless);
+    if (src_buf_ptr == NULL && src_size > 0) goto E1;
+    size = (jlong) zstd_java_decompressedSize(src_buf_ptr + src_offset, (size_t) src_size, magicless);
 E1: return size;
 }
 
@@ -280,7 +247,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_getErrorCode
  */
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_loadDictDecompress
   (JNIEnv *env, jclass obj, jlong stream, jbyteArray dict, jint dict_size) {
-    if (dict == NULL) return -ZSTD_error_dictionary_wrong;
+    if (dict == NULL || dict_size < 0 || dict_size > (*env)->GetArrayLength(env, dict)) return -ZSTD_error_dictionary_wrong;
     size_t size = -ZSTD_error_memory_allocation;
     void *dict_buff = (*env)->GetPrimitiveArrayCritical(env, dict, NULL);
     if (dict_buff == NULL) goto E1;
@@ -298,7 +265,7 @@ E1: return size;
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_loadFastDictDecompress
   (JNIEnv *env, jclass obj, jlong stream, jobject dict) {
     if (dict == NULL) return -ZSTD_error_dictionary_wrong;
-    jclass dict_clazz = (*env)->GetObjectClass(env, dict);
+    jclass dict_clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictDecompress");
     jfieldID decompress_dict = (*env)->GetFieldID(env, dict_clazz, "nativePtr", "J");
     ZSTD_DDict* ddict = (ZSTD_DDict*)(intptr_t)(*env)->GetLongField(env, dict, decompress_dict);
     if (ddict == NULL) return -ZSTD_error_dictionary_wrong;
@@ -313,7 +280,7 @@ JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_loadFastDictDecompress
  */
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_loadDictCompress
   (JNIEnv *env, jclass obj, jlong stream, jbyteArray dict, jint dict_size) {
-    if (dict == NULL) return -ZSTD_error_dictionary_wrong;
+    if (dict == NULL || dict_size < 0 || dict_size > (*env)->GetArrayLength(env, dict)) return -ZSTD_error_dictionary_wrong;
     size_t size = -ZSTD_error_memory_allocation;
     void *dict_buff = (*env)->GetPrimitiveArrayCritical(env, dict, NULL);
     if (dict_buff == NULL) goto E1;
@@ -331,7 +298,7 @@ E1: return size;
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_loadFastDictCompress
   (JNIEnv *env, jclass obj, jlong stream, jobject dict) {
     if (dict == NULL) return -ZSTD_error_dictionary_wrong;
-    jclass dict_clazz = (*env)->GetObjectClass(env, dict);
+    jclass dict_clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictCompress");
     jfieldID compress_dict = (*env)->GetFieldID(env, dict_clazz, "nativePtr", "J");
     ZSTD_CDict* cdict = (ZSTD_CDict*)(intptr_t)(*env)->GetLongField(env, dict, compress_dict);
     if (cdict == NULL) return -ZSTD_error_dictionary_wrong;
@@ -613,6 +580,16 @@ JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_hashLogMin
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_hashLogMax
   (JNIEnv *env, jclass obj) {
     return ZSTD_HASHLOG_MAX;
+}
+
+JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_searchLengthMin
+  (JNIEnv *env, jclass obj) {
+    return ZSTD_MINMATCH_MIN;
+}
+
+JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_searchLengthMax
+  (JNIEnv *env, jclass obj) {
+    return ZSTD_MINMATCH_MAX;
 }
 
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_Zstd_searchLogMin

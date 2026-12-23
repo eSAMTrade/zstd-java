@@ -42,9 +42,13 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
     private boolean frameFinished = true;
     private boolean isClosed = false;
     private boolean isMultiDict = false;
-    // Dicts loaded while multi-dict mode was on. Native zstd keeps them in the DCtx's ddictSet,
-    // which is only freed together with the DCtx (not by switching back to single-dict mode or by
-    // loading another dict), so they must stay locked until close().
+    // What available() found: a byte that was already decompressed. Or the error that every read has to give from now on.
+    private int nextByte = -1;
+    private @Nullable ZstdIOException nextError;
+    // Where in the source buffer the frame starts that available() has begun to read ahead, if no read has followed.
+    private long nextFrame = -1;
+    // Dicts loaded while multi-dict mode was on. Native zstd keeps them in the DCtx's ddictSet, which it
+    // drops as a whole: when the mode is switched off, when a dict is loaded as bytes, and with the DCtx.
     private LinkedList<ZstdDictDecompress> active_dicts =  new LinkedList<ZstdDictDecompress>();
     // The dict loaded while in single-dict mode, if any. Native only references it as the current
     // DCtx dict (never in ddictSet), so it can be released as soon as another dict replaces it.
@@ -81,7 +85,7 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         this.srcCapacity = srcByteBuffer.remaining();
         // memory barrier
         synchronized(this) {
-            this.stream = createDStream();
+            this.stream = Objects.requireCreated(createDStream(), "ZSTD_createDStream");
             initDStream(stream);
         }
     }
@@ -104,10 +108,9 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
-        int size = Zstd.loadDictDecompress(stream, dict, dict.length);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        undoLookAhead();
+        ZstdIOException.check(Zstd.loadDictDecompress(stream, dict, dict.length));
+        releaseDicts();
         return this;
     }
 
@@ -115,37 +118,24 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
+        undoLookAhead();
         if (dict != null) {
             dict.acquireSharedLock();
         }
         int size = Zstd.loadFastDictDecompress(stream, dict);
-        if (Zstd.isError(size)) {
-            if (dict != null) {
-                long code = Zstd.getErrorCode(size);
-                if (code == Zstd.errStageWrong() || code == Zstd.errDictionaryWrong()) {
-                    // failed before the DCtx was touched: native does not reference the dict
-                    dict.releaseSharedLock();
-                } else {
-                    // ZSTD_DCtx_refDDict fails on growing ddictSet only after it has made this dict
-                    // the current one, so native may still use it: keep it locked until close()
-                    active_dicts.addFirst(dict);
-                }
+        ZstdDictDecompress unused = dict;
+        if (!Zstd.isError(size)) {
+            // ZSTD_DCtx_refDDict dropped the previous current dict, and added this one to ddictSet in multi-dict mode
+            unused = singleDict;
+            singleDict = isMultiDict ? null : dict;
+            if (isMultiDict) {
+                active_dicts.addFirst(dict);
             }
-            throw new ZstdIOException(size);
         }
-        // ZSTD_DCtx_refDDict dropped the previous current dict. If that one was loaded in
-        // single-dict mode it is not in ddictSet, so native no longer references it.
-        ZstdDictDecompress previous = singleDict;
-        if (isMultiDict) {
-            // native added it to ddictSet: keep it locked until close()
-            active_dicts.addFirst(dict);
-            singleDict = null;
-        } else {
-            singleDict = dict;
+        if (unused != null) {
+            unused.releaseSharedLock();
         }
-        if (previous != null) {
-            previous.releaseSharedLock();
-        }
+        ZstdIOException.check(size);
         return this;
     }
 
@@ -153,10 +143,8 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
-        int size = Zstd.setDecompressionLongMax(stream, windowLogMax);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        undoLookAhead();
+        ZstdIOException.check(Zstd.setDecompressionLongMax(stream, windowLogMax));
         return this;
     }
 
@@ -164,12 +152,41 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
+        undoLookAhead();
         int size = Zstd.setRefMultipleDDicts(stream, useMultiple);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(size);
         isMultiDict = useMultiple;
+        if (!useMultiple) {
+            releaseDictSet();
+        }
         return this;
+    }
+
+    private void releaseDictSet() {
+        while (active_dicts.size() > 0) {
+            active_dicts.removeLast().releaseSharedLock();
+        }
+    }
+
+    private void releaseDicts() {
+        releaseDictSet();
+        if (singleDict != null) {
+            singleDict.releaseSharedLock();
+            singleDict = null;
+        }
+    }
+
+    /** Settings can change only between two frames. If available() went on from there, this goes back. */
+    private void undoLookAhead() throws IOException {
+        if (nextFrame >= 0) {
+            ZstdIOException.check(resetDStream(stream));
+            srcPos = nextFrame;
+            needRead = false;
+            frameFinished = true;
+            nextByte = -1;
+            nextError = null;
+            nextFrame = -1;
+        }
     }
 
     public synchronized int read(byte @NotNull [] dst, int offset, int len) throws IOException {
@@ -180,25 +197,29 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         }
         if (len == 0) {
             return 0;
-        } else {
-            int result = 0;
-            while (result == 0) {
-                result = readInternal(dst, offset, len);
-            }
-            return result;
         }
-    }
-
-    int readInternal(byte @NotNull [] dst, int offset, int len) throws IOException {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
-
-        // guard against buffer overflows
-        if (offset < 0 || len < 0 || len > dst.length - offset) {
-            throw new IndexOutOfBoundsException("Requested length " + len
-                    + " from offset " + offset + " in buffer of size " + dst.length);
+        if (nextError != null) {
+            throw nextError;
         }
+        nextFrame = -1;
+        if (nextByte >= 0) {
+            dst[offset] = (byte) nextByte;
+            nextByte = -1;
+            // and what else the frame has that can be had without reading the wrapped stream: no read goes on into the next frame
+            return len == 1 || needRead || frameFinished ? 1 : 1 + readInternal(dst, offset + 1, len - 1, false);
+        }
+        int result = 0;
+        while (result == 0) {
+            result = readInternal(dst, offset, len, true);
+        }
+        return result;
+    }
+
+    /** Without canRead it only takes what is already in this stream, and gives 0 if that is nothing. */
+    private int readInternal(byte @NotNull [] dst, int offset, int len, boolean canRead) throws IOException {
         int dstSize = offset + len;
         dstPos = offset;
         long lastDstPos = -1;
@@ -206,6 +227,9 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         while (dstPos < dstSize && lastDstPos < dstPos) {
             // we will read only if data from the upstream is available OR
             // we have not yet produced any output
+            if (needRead && !canRead) {
+                break;
+            }
             if (needRead && (in.available() > 0 || dstPos == offset)) {
                 srcSize = in.read(src, srcOffset, srcCapacity);
                 // The count is handed to native code as the source length: a wrapped stream
@@ -248,7 +272,9 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
             long size = decompressStream(stream, dst, dstSize, src, srcOffset, (int) srcSize);
 
             if (Zstd.isError(size)) {
-                throw new ZstdIOException(size);
+                // For good: the positions are those from before the call, but what zstd did since then is lost.
+                nextError = new ZstdIOException(size);
+                throw nextError;
             }
 
             // we have completed a frame
@@ -269,31 +295,45 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
 
     public synchronized int read() throws IOException {
         byte[] oneByte = new byte[1];
-        int result = 0;
-        while (result == 0) {
-            result = readInternal(oneByte, 0, 1);
-        }
-        if (result == 1) {
-            return oneByte[0] & 0xff;
-        } else {
-            return -1;
-        }
+        return read(oneByte, 0, 1) == 1 ? oneByte[0] & 0xff : -1;
     }
 
     public synchronized int available() throws IOException {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
-        if (!needRead) {
-            return 1;
-        } else {
-            return in.available();
+        // There can be data in the decompressor or in the source buffer, or only input that gives none: the only way
+        // to know is to try. A wrong 1 would make a caller wait in read for the wrapped stream.
+        byte[] oneByte = new byte[1];
+        while (!needRead && nextByte < 0 && nextError == null) {
+            if (frameFinished) {
+                nextFrame = srcPos;
+            }
+            try {
+                if (readInternal(oneByte, 0, 1, false) == 1) {
+                    nextByte = oneByte[0] & 0xff;
+                }
+            } catch (ZstdIOException e) {
+                // It is in nextError.
+            }
         }
+        return nextByte >= 0 || nextError != null ? 1 : in.available();
     }
 
     /* we don't support mark/reset */
     public boolean markSupported() {
         return false;
+    }
+
+    /** Does nothing: {@link #reset()} is not supported. */
+    @Override
+    public void mark(int readLimit) {
+    }
+
+    /** Always fails. It must not reach the wrapped stream, which would silently go back in the compressed data. */
+    @Override
+    public void reset() throws IOException {
+        throw new IOException("mark/reset not supported");
     }
 
     /* we can skip forward */
@@ -361,9 +401,7 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         // Reset the native context first so that on error the stream object
         // remains bound to the previous InputStream and is still usable.
         long size = resetDStream(stream);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(size);
         InputStream oldInputStream = this.in;
         this.in = newInput;
         this.dstPos = 0;
@@ -371,6 +409,9 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         this.srcSize = 0;
         this.needRead = true;
         this.frameFinished = true;
+        this.nextByte = -1;
+        this.nextError = null;
+        this.nextFrame = -1;
         return oldInputStream;
     }
 
@@ -378,16 +419,13 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         if (isClosed) {
             return;
         }
-        while (active_dicts.size() > 0) {
-            active_dicts.removeLast().releaseSharedLock();
-        }
-        if (singleDict != null) {
-            singleDict.releaseSharedLock();
-            singleDict = null;
-        }
         isClosed = true;
-        bufferPool.release(srcByteBuffer);
-        freeDStream(stream);
-        in.close();
+        try {
+            freeDStream(stream); // before the dictionaries, as it refers to them
+            releaseDicts();
+            bufferPool.release(srcByteBuffer);
+        } finally {
+            in.close();
+        }
     }
 }

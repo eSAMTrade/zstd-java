@@ -20,6 +20,10 @@ import java.nio.channels.SeekableByteChannel;
  * A read after a seek decompresses from the start of the frame it lands in; reading on from there
  * repeats no work. Closing it closes its source, and is required to free native memory.
  * <p>
+ * Damaged data is an {@link IOException}. zstd's checks, and the checksums of the seek table if it has them, are of whole
+ * frames: a frame is verified when it is read to its end. Reading everything in sequence also verifies the sizes in the
+ * seek table; a seek trusts them.
+ * <p>
  * A file without a seek table, such as one left by a crash, is refused: see
  * {@link ZstdSeekableOutputStream#repair}.
  */
@@ -35,6 +39,9 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
 
     private final @NotNull SeekableByteChannel source;
     private final long sourceSize;
+    private long tableStart;
+    /** True while zstd runs: it calls the source, which must not free or reuse the state of zstd. */
+    private boolean busy;
     private final byte @NotNull [] sourceBuffer = new byte[BUFFER_SIZE];
     private final @NotNull ByteBuffer sourceView = ByteBuffer.wrap(sourceBuffer);
 
@@ -58,9 +65,6 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
         this.sourceSize = source.size();
         buffer.limit(0);
         nativePtr = create();
-        if (nativePtr == 0) {
-            throw new OutOfMemoryError("Cannot create the seekable decompressor");
-        }
         boolean loaded = false;
         try {
             // A source too short to have a table fails in seekSource, as an I/O error.
@@ -76,6 +80,11 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
                     + "it is incomplete, or not in the seekable format");
             } else if (result != 0) {
                 throw new ZstdIOException(result, "Invalid zstd seek table");
+            }
+            if (compressedSize(nativePtr) != tableStart) {
+                // Several files put together, or a file written over a longer one: the table is about other data.
+                throw new ZstdIOException(Zstd.errCorruptionDetected(), "The zstd seek table is for "
+                    + compressedSize(nativePtr) + " bytes, but has " + tableStart + " bytes before it");
             }
             frameCount = frameCount(nativePtr);
             size = frameCount == 0 ? 0
@@ -168,6 +177,9 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
             return 0;
         }
         if (position >= size) {
+            if (position == size) {
+                decompress(); // no data, but frames without data at the end are checked
+            }
             return -1;
         }
         if (position < bufferStart || position >= bufferStart + buffer.limit()) {
@@ -184,15 +196,21 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
     }
 
     private void fillBuffer() throws IOException {
-        int wanted = (int) Math.min(BUFFER_SIZE, size - position);
         buffer.clear();
         buffer.limit(0); // stays empty if this fails
-        long result = decompress(nativePtr, sourceBuffer, buffer, wanted, position);
-        if (Zstd.isError(result)) {
-            throw new ZstdIOException(result);
-        }
+        int count = decompress();
         bufferStart = position;
-        buffer.limit((int) result);
+        buffer.limit(count);
+    }
+
+    /** Puts the data at the position in the buffer, up to the end of its frame at most. */
+    private int decompress() throws IOException {
+        busy = true;
+        try {
+            return (int) ZstdIOException.check(decompress(nativePtr, sourceBuffer, buffer, BUFFER_SIZE, position));
+        } finally {
+            busy = false;
+        }
     }
 
     @Override
@@ -231,6 +249,7 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
     @Override
     public synchronized void close() throws IOException {
         if (nativePtr != 0) {
+            ensureOpen();
             free(nativePtr);
             nativePtr = 0;
             source.close();
@@ -240,6 +259,9 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
     private void ensureOpen() throws IOException {
         if (nativePtr == 0) {
             throw new ClosedChannelException();
+        }
+        if (busy) {
+            throw new IllegalStateException("Used by its own source, while reading from it");
         }
     }
 
@@ -256,9 +278,13 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
 
     /** Called from native code. */
     private boolean seekSource(long offset, boolean fromEnd) throws IOException {
-        long target = fromEnd ? sourceSize + offset : offset;
-        if (target < 0 || target > sourceSize) {
-            return false;
+        long target = offset;
+        if (fromEnd) {
+            target += sourceSize;
+            if (target < 0) {
+                return false;
+            }
+            tableStart = target; // the last one is
         }
         source.position(target);
         return true;
@@ -268,6 +294,7 @@ public final class ZstdSeekableInputStream extends InputStream implements Seekab
     private static native void free(long ptr);
     private native long loadTable(long ptr, byte @NotNull [] sourceBuffer);
     private native long decompress(long ptr, byte @NotNull [] sourceBuffer, @NotNull ByteBuffer dst, int size, long offset);
+    private static native long compressedSize(long ptr);
     private static native int frameCount(long ptr);
     private static native long frameStart(long ptr, int frame);
     private static native long frameDataSize(long ptr, int frame);

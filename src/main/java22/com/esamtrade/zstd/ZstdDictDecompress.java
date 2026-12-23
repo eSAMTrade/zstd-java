@@ -5,8 +5,9 @@ import com.esamtrade.zstd.util.Native;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.nio.ByteBuffer;
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
 
 public class ZstdDictDecompress extends SharedDictBase {
 
@@ -14,28 +15,21 @@ public class ZstdDictDecompress extends SharedDictBase {
         Native.load();
     }
 
-    /* The sole pointer state, kept as a long: nativePtr() hands it to Zstd.loadFastDict*
-     * and the contexts/streams, which take or rewrap the pointer as a long. */
     private long nativePtr = 0L;
 
     private ByteBuffer sharedDict = null;
 
     private void init(byte @NotNull [] dict, int dict_offset, int dict_size, int dictContentType) {
-        nativePtr = ZstdBinding.createDDict(
-                MemorySegment.ofArray(dict).asSlice(dict_offset, dict_size), dict_size, dictContentType).address();
+        try (Arena arena = Arena.ofConfined()) { // copied twice, but the call is not critical
+            MemorySegment copy = arena.allocate(dict_size).copyFrom(MemorySegment.ofArray(dict).asSlice(dict_offset, dict_size));
+            nativePtr = ZstdBinding.createDDict(copy, dict_size, false, dictContentType).address();
+        }
     }
 
-    private void initDirect(@NotNull ByteBuffer dict, int byReference, int dictContentType) {
-        ByteBuffer buf = dict.duplicate();
-        int dict_size = buf.remaining();
-        if (dict_size <= 0){
-            throw new IllegalArgumentException("dict cannot be empty.");
-        }
-        // ofBuffer already covers [position, limit), the range supplied by the constructor.
-        MemorySegment segment = MemorySegment.ofBuffer(buf);
-        nativePtr = (byReference == 0
-                ? ZstdBinding.createDDict(segment, dict_size, dictContentType)
-                : ZstdBinding.createDDictByReference(segment, dict_size, dictContentType)).address();
+    private void initDirect(@NotNull ByteBuffer dict, int dict_offset, int dict_size, int byReference,
+                                   int dictContentType) {
+        nativePtr = ZstdBinding.createDDict(ZstdBinding.whole(dict).asSlice(dict_offset, dict_size), dict_size, byReference != 0,
+                dictContentType).address();
     }
 
     private void free() {
@@ -94,9 +88,7 @@ public class ZstdDictDecompress extends SharedDictBase {
         }
         init(dict, offset, length, type.value());
 
-        if (nativePtr == 0L) {
-           throw new IllegalStateException("ZSTD_createDDict failed");
-        }
+        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
         // Ensures that even if ZstdDictDecompress is created and published through a race, no thread could observe
         // nativePtr == 0.
         storeFence();
@@ -133,13 +125,17 @@ public class ZstdDictDecompress extends SharedDictBase {
      */
     public ZstdDictDecompress(@NotNull ByteBuffer dict, boolean byReference, @NotNull ZstdDictContentType type) {
         java.util.Objects.requireNonNull(type, "type");
+        int pos = dict.position();
+        int length = dict.limit() - pos;
         if (!dict.isDirect()) {
             throw new IllegalArgumentException("dict must be a direct buffer");
         }
-        initDirect(dict, byReference ? 1 : 0, type.value());
-        if (nativePtr == 0L) {
-           throw new IllegalStateException("ZSTD_createDDict failed");
+        if (length <= 0) {
+            throw new IllegalArgumentException("dict cannot be empty.");
         }
+        initDirect(dict, pos, length, byReference ? 1 : 0, type.value());
+
+        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
         if (byReference) {
             sharedDict = dict; // ensures the dict is not garbage collected while this object remains
         }
@@ -151,7 +147,7 @@ public class ZstdDictDecompress extends SharedDictBase {
 
     /**
      * The raw {@code ZSTD_DDict*}. Package-private: it lets the JDK 22+ (FFM) variants pass the pointer to
-     * {@code zstd_java_DCtx_refDDict} directly, the way the JNI code reads it off this object with {@code GetLongField}.
+     * {@code ZSTD_DCtx_refDDict} directly, the way the JNI code reads it off this object with {@code GetLongField}.
      */
     long nativePtr() {
         return nativePtr;

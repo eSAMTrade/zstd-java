@@ -31,6 +31,14 @@ public class ZstdException extends RuntimeException {
         this.code = code;
     }
 
+    /** Returns the result of a Zstd library call, unless it is an error. */
+    static long check(long result) {
+        if (Zstd.isError(result)) {
+            throw new ZstdException(result);
+        }
+        return result;
+    }
+
     /**
      * Get the Zstd error code that caused the exception.
      *

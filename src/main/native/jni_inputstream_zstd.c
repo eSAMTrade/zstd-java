@@ -8,6 +8,10 @@
 static jfieldID src_pos_id;
 static jfieldID dst_pos_id;
 
+/* Defined in ffm_zstd.c, which FFM calls directly. */
+size_t zstd_java_decompressStream(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, size_t* dstPos,
+                                  const void* src, size_t srcSize, size_t* srcPos);
+
 /*
  * Class:     com_esamtrade_zstd_ZstdInputStreamNoFinalizer
  * Method:    recommendedDInSize
@@ -55,7 +59,8 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdInputStreamNoFinalizer_freeD
  */
 JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_ZstdInputStreamNoFinalizer_initDStream
   (JNIEnv *env, jclass obj, jlong stream) {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdInputStreamNoFinalizer");
     // Initialize the fields ids only once - they can't change
     src_pos_id = (*env)->GetFieldID(env, clazz, "srcPos", "J");
     dst_pos_id = (*env)->GetFieldID(env, clazz, "dstPos", "J");
@@ -95,14 +100,12 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdInputStreamNoFinalizer_decom
     char *src_buff = (char*)(*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buff == NULL) goto E2;
 
-    ZSTD_outBuffer output = { dst_buff, dst_size, dst_pos };
-    ZSTD_inBuffer input = { src_buff + src_offset, src_size, src_pos };
-
-    size = ZSTD_decompressStream((ZSTD_DCtx *)(intptr_t) stream, &output, &input);
+    size = zstd_java_decompressStream((ZSTD_DCtx *)(intptr_t) stream, dst_buff, dst_size, &dst_pos,
+                                      src_buff + src_offset, src_size, &src_pos);
 
     (*env)->ReleasePrimitiveArrayCritical(env, src, src_buff, JNI_ABORT);
 E2: (*env)->ReleasePrimitiveArrayCritical(env, dst, dst_buff, 0);
-    (*env)->SetLongField(env, obj, dst_pos_id, output.pos);
-    (*env)->SetLongField(env, obj, src_pos_id, input.pos);
+    (*env)->SetLongField(env, obj, dst_pos_id, dst_pos);
+    (*env)->SetLongField(env, obj, src_pos_id, src_pos);
 E1: return (jlong) size;
 }

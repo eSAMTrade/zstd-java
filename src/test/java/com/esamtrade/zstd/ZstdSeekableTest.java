@@ -1,18 +1,20 @@
 package com.esamtrade.zstd;
 
+import com.esamtrade.zstd.SeekableFiles.FailingOutput;
+import com.esamtrade.zstd.SeekableFiles.Frame;
+import com.esamtrade.zstd.SeekableFiles.MemorySource;
+import com.esamtrade.zstd.SeekableFiles.Repaired;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -24,13 +26,28 @@ import java.nio.channels.NonWritableChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
 
+import static com.esamtrade.zstd.SeekableFiles.BLOCK_SIZE;
+import static com.esamtrade.zstd.SeekableFiles.FRAME_SIZE;
+import static com.esamtrade.zstd.SeekableFiles.K;
+import static com.esamtrade.zstd.SeekableFiles.compress;
+import static com.esamtrade.zstd.SeekableFiles.concat;
+import static com.esamtrade.zstd.SeekableFiles.dataSizes;
+import static com.esamtrade.zstd.SeekableFiles.decompressAll;
+import static com.esamtrade.zstd.SeekableFiles.json;
+import static com.esamtrade.zstd.SeekableFiles.open;
+import static com.esamtrade.zstd.SeekableFiles.openForWrite;
+import static com.esamtrade.zstd.SeekableFiles.parse;
+import static com.esamtrade.zstd.SeekableFiles.readAll;
+import static com.esamtrade.zstd.SeekableFiles.readAt;
+import static com.esamtrade.zstd.SeekableFiles.repair;
+import static com.esamtrade.zstd.SeekableFiles.slice;
+import static com.esamtrade.zstd.SeekableFiles.write;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -45,9 +62,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class ZstdSeekableTest {
 
-    private static final int K = 1024;
-    private static final int BLOCK_SIZE = 128 * K;
-    private static final int FRAME_SIZE = 300 * K; // two blocks and a partial one
     private static final int DEFAULT_FRAME_SIZE = 16 * 1024 * K;
 
     // ---------------------------------------------------------------- frames and blocks
@@ -252,6 +266,20 @@ class ZstdSeekableTest {
     }
 
     @Test
+    void closeRightAfterFrameClosingFlushAddsNoEmptyFrame() throws IOException {
+        byte[] data = json(FRAME_SIZE);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZstdSeekableOutputStream out = new ZstdSeekableOutputStream(bytes, 3, FRAME_SIZE, 0, true, true)) {
+            out.write(data);
+            out.flush();
+            assertEquals(0, out.getFrameData());
+        }
+        List<Frame> frames = parse(bytes.toByteArray());
+        assertArrayEquals(new int[] {FRAME_SIZE}, dataSizes(frames));
+        assertArrayEquals(data, concat(frames));
+    }
+
+    @Test
     void endFrameEndsAFrameEarlyOnce() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ZstdSeekableOutputStream out = new ZstdSeekableOutputStream(bytes)) {
@@ -364,6 +392,12 @@ class ZstdSeekableTest {
             source.bytesRead = 0;
             assertArrayEquals(slice(data, 600 * K, 100), readAt(in, 600 * K, 100));
             assertTrue(source.bytesRead <= frames.get(2).compressed.length, "read " + source.bytesRead);
+            // In the middle of the file, near the end and at the start of a frame.
+            for (int position : new int[] {590 * K, 300 * K}) {
+                source.bytesRead = 0;
+                assertArrayEquals(slice(data, position, 100), readAt(in, position, 100));
+                assertTrue(source.bytesRead <= frames.get(1).compressed.length, "read " + source.bytesRead + " at " + position);
+            }
             assertEquals(1, in.getFrameAt(600 * K - 1));
             assertEquals(2, in.getFrameAt(600 * K));
         }
@@ -446,6 +480,59 @@ class ZstdSeekableTest {
         }
     }
 
+    /**
+     * Scenario: a file with skippable frames, and frames that have no data, in all places and many in a row.
+     * Expected: they change nothing in what is read, from the start and after a seek.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void framesWithoutDataAreLegal(boolean checksum) throws IOException {
+        byte[] data = json(3000);
+        List<Frame> withData = parse(compress(data, 1000, 3, 1000, 0, checksum));
+        ByteArrayOutputStream unknownSize = new ByteArrayOutputStream();
+        new ZstdOutputStream(unknownSize, 1).setChecksum(true).close();
+        List<Frame> empty = new ArrayList<>();
+        for (byte[] frame : Arrays.asList(skippableFrame(0), skippableFrame(200 * K), Zstd.compress(new byte[0]),
+                unknownSize.toByteArray(), new byte[0])) {
+            empty.add(new Frame(frame, 0, checksum ? 0 : null));
+        }
+        List<Frame> frames = new ArrayList<>(empty);
+        for (Frame frame : withData) {
+            frames.add(frame);
+            for (int i = 0; i < 100; i++) {
+                frames.addAll(empty);
+            }
+        }
+        try (ZstdSeekableInputStream in = open(SeekableFiles.file(frames, checksum))) {
+            assertEquals(3 + 5 * 301, in.getFrameCount());
+            assertArrayEquals(data, readAll(in));
+            assertEquals(-1, in.read());
+            assertArrayEquals(slice(data, 2000, 1000), readAt(in, 2000, 1000));
+            assertArrayEquals(slice(data, 0, 1500), readAt(in, 0, 1500));
+        }
+        try (ZstdSeekableInputStream in = open(SeekableFiles.file(empty, checksum))) {
+            assertEquals(0, in.size());
+            assertEquals(-1, in.read());
+        }
+    }
+
+    /** Scenario: a skippable frame in the middle, which can have up to 4 GiB of anything. Expected: its content is not read. */
+    @Test
+    void theContentOfASkippableFrameIsNotRead() throws IOException {
+        byte[] data = json(2000);
+        List<Frame> frames = parse(compress(data, 1000, 3));
+        frames.add(1, new Frame(skippableFrame(500 * K), 0, null));
+        MemorySource source = new MemorySource(SeekableFiles.file(frames, false));
+        try (ZstdSeekableInputStream in = new ZstdSeekableInputStream(source)) {
+            assertArrayEquals(data, readAll(in));
+        }
+        assertTrue(source.bytesRead < 5000, "read " + source.bytesRead);
+    }
+
+    private static byte[] skippableFrame(int size) {
+        return ByteBuffer.allocate(8 + size).order(ByteOrder.LITTLE_ENDIAN).putInt(0x184D2A50).putInt(size).array();
+    }
+
     // ---------------------------------------------------------------- crashes
 
     @Test
@@ -526,7 +613,9 @@ class ZstdSeekableTest {
         Repaired repaired = repair(file, false);
         assertEquals(650 * K, repaired.size);
         assertArrayEquals(file, repaired.file);
-        assertThrows(ZstdIOException.class, () -> repair("this is not zstd data".getBytes(UTF_8), false));
+        ZstdIOException e = assertThrows(ZstdIOException.class, () -> repair("this is not zstd data".getBytes(UTF_8), false));
+        assertEquals(Zstd.errPrefixUnknown(), e.getErrorCode());
+        assertTrue(e.getMessage().startsWith("Nothing to recover: "));
     }
 
     @Test
@@ -542,6 +631,28 @@ class ZstdSeekableTest {
         }
         try (ZstdSeekableInputStream in = new ZstdSeekableInputStream(FileChannel.open(fixed))) {
             assertArrayEquals(data, readAll(in));
+        }
+    }
+
+    /** Scenario: repair into a stream that has data, in a frame that is still open, then write more. Expected: all of it, in order. */
+    @Test
+    void repairAppendsToTheDataOfTheDestination() throws IOException {
+        byte[] data = json(700 * K);
+        byte[] file = compress(slice(data, 1000, 650 * K), FRAME_SIZE, 3);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZstdSeekableOutputStream to = new ZstdSeekableOutputStream(bytes, 3, 0, 0, true, false)) {
+            to.write(data, 0, 1000);
+            // Cut in the last frame, so that both ways are used: copied, and compressed again.
+            MemorySource cut = new MemorySource(Arrays.copyOf(file, file.length - 100));
+            long recovered = ZstdSeekableOutputStream.repair(cut, to);
+            assertTrue(recovered >= 600 * K, "recovered " + recovered);
+            assertEquals(1000 + recovered, to.position());
+            to.write(data, (int) to.position(), 2000);
+            assertEquals(3000 + recovered, to.position());
+        }
+        try (ZstdSeekableInputStream in = open(bytes.toByteArray())) {
+            assertEquals(1000, in.getFrameSize(0));
+            assertArrayEquals(Arrays.copyOf(data, (int) in.size()), readAll(in));
         }
     }
 
@@ -576,281 +687,5 @@ class ZstdSeekableTest {
         in.close();
         assertThrows(IOException.class, in::read);
         assertThrows(IOException.class, () -> in.getFrameSize(0));
-    }
-
-    // ---------------------------------------------------------------- data
-
-    /** A JSON array of exactly the given size: order book updates, then padding inside the last string. */
-    private static byte[] json(int size) {
-        Random random = new Random(1);
-        StringBuilder text = new StringBuilder("[");
-        for (int revision = 1; text.length() < size - 200; revision++) {
-            text.append("{\"contractId\":").append(1000 + random.nextInt(50))
-                .append(",\"revision\":").append(revision)
-                .append(",\"side\":\"BUY\",\"price\":").append(5000 + random.nextInt(300))
-                .append(",\"qty\":").append(1 + random.nextInt(200))
-                .append(",\"state\":\"ACTIVE\"},\n");
-        }
-        text.append("{\"end\":\"");
-        while (text.length() < size - 3) {
-            text.append('x');
-        }
-        byte[] bytes = text.append("\"}]").toString().getBytes(UTF_8);
-        assertEquals(size, bytes.length);
-        return bytes;
-    }
-
-    // ---------------------------------------------------------------- an independent reader of the format
-
-    private static final class Frame {
-        final byte[] compressed;
-        final int dataSize;
-        final Integer checksum;
-
-        Frame(byte[] compressed, int dataSize, Integer checksum) {
-            this.compressed = compressed;
-            this.dataSize = dataSize;
-            this.checksum = checksum;
-        }
-
-        byte[] data() throws IOException {
-            return decompressAll(compressed, false);
-        }
-
-        /** Number of blocks, from the block headers of the zstd frame. */
-        int blocks() {
-            ByteBuffer b = ByteBuffer.wrap(compressed).order(ByteOrder.LITTLE_ENDIAN);
-            assertEquals(0xFD2FB528, b.getInt());
-            int descriptor = b.get() & 0xFF;
-            int singleSegment = (descriptor >> 5) & 1;
-            int contentSize = descriptor >> 6 == 0 ? singleSegment : 1 << (descriptor >> 6);
-            skip(b, 1 - singleSegment + new int[] {0, 1, 2, 4}[descriptor & 3] + contentSize);
-            int count = 0;
-            boolean last = false;
-            while (!last) {
-                int header = (b.get() & 0xFF) | (b.get() & 0xFF) << 8 | (b.get() & 0xFF) << 16;
-                last = (header & 1) == 1;
-                boolean isRle = ((header >> 1) & 3) == 1;
-                skip(b, isRle ? 1 : header >> 3);
-                count++;
-            }
-            if ((descriptor & 4) != 0) {
-                skip(b, 4);
-            }
-            assertFalse(b.hasRemaining(), "the frame ends where the seek table says");
-            return count;
-        }
-    }
-
-    /** Through Buffer: ByteBuffer has its own position(int) only since Java 9. */
-    private static void skip(Buffer b, int count) {
-        b.position(b.position() + count);
-    }
-
-    /** Splits a file into its frames, by the seek table at its end. */
-    private static List<Frame> parse(byte[] file) {
-        ByteBuffer b = ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN);
-        assertEquals(0x8F92EAB1, b.getInt(file.length - 4), "seek table end mark");
-        boolean hasChecksum = (b.get(file.length - 5) & 0x80) != 0;
-        int count = b.getInt(file.length - 9);
-        int tableStart = file.length - 9 - count * (hasChecksum ? 12 : 8) - 8;
-        assertEquals(0x184D2A5E, b.getInt(tableStart), "seek table start mark");
-        assertEquals(file.length - tableStart - 8, b.getInt(tableStart + 4));
-        skip(b, tableStart + 8);
-        List<Frame> frames = new ArrayList<>();
-        int start = 0;
-        for (int i = 0; i < count; i++) {
-            int compressed = b.getInt();
-            int data = b.getInt();
-            frames.add(new Frame(slice(file, start, compressed), data, hasChecksum ? b.getInt() : null));
-            start += compressed;
-        }
-        assertEquals(tableStart, start, "the frames fill the file up to the seek table");
-        return frames;
-    }
-
-    private static int[] dataSizes(List<Frame> frames) {
-        return frames.stream().mapToInt(frame -> frame.dataSize).toArray();
-    }
-
-    /** The data of the frames, each decompressed alone. */
-    private static byte[] concat(List<Frame> frames) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        for (Frame frame : frames) {
-            out.write(frame.data());
-        }
-        return out.toByteArray();
-    }
-
-    /** With the plain zstd stream, which knows nothing about seek tables. */
-    private static byte[] decompressAll(byte[] file, boolean continuous) throws IOException {
-        try (InputStream in = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(file)).setContinuous(continuous)) {
-            return readAll(in);
-        }
-    }
-
-    // ---------------------------------------------------------------- helpers
-
-    private interface Opener {
-        ZstdSeekableOutputStream open(OutputStream out) throws IOException;
-    }
-
-    private static byte[] write(byte[] data, Opener opener) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (ZstdSeekableOutputStream out = opener.open(bytes)) {
-            out.write(data);
-        }
-        return bytes.toByteArray();
-    }
-
-    private static byte[] compress(byte[] data, int frameSize, int level) throws IOException {
-        return compress(data, frameSize, level, 1000, 0, false);
-    }
-
-    private static byte[] compress(byte[] data, int frameSize, int level, int writeSize, int blockSize, boolean checksum)
-            throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (ZstdSeekableOutputStream out = new ZstdSeekableOutputStream(bytes, level, frameSize, blockSize, checksum, false)) {
-            for (int from = 0; from < data.length; from += writeSize) {
-                out.write(data, from, Math.min(writeSize, data.length - from));
-            }
-        }
-        return bytes.toByteArray();
-    }
-
-    private static final class Repaired {
-        final long size;
-        final byte[] file;
-
-        Repaired(long size, byte[] file) {
-            this.size = size;
-            this.file = file;
-        }
-    }
-
-    private static Repaired repair(byte[] damaged, boolean checksum) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        long size;
-        try (ZstdSeekableOutputStream out = new ZstdSeekableOutputStream(bytes, 3, 0, 0, checksum, false)) {
-            size = ZstdSeekableOutputStream.repair(new MemorySource(damaged), out);
-        }
-        return new Repaired(size, bytes.toByteArray());
-    }
-
-    private static ZstdSeekableInputStream open(byte[] file) throws IOException {
-        return new ZstdSeekableInputStream(new MemorySource(file));
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[10000];
-        for (int read = in.read(buffer); read >= 0; read = in.read(buffer)) {
-            out.write(buffer, 0, read);
-        }
-        return out.toByteArray();
-    }
-
-    private static byte[] readAt(ZstdSeekableInputStream in, long position, int size) throws IOException {
-        in.seek(position);
-        byte[] result = new byte[size];
-        new DataInputStream(in).readFully(result);
-        return result;
-    }
-
-    private static byte[] slice(byte[] data, int from, int count) {
-        return Arrays.copyOfRange(data, from, from + count);
-    }
-
-    private static FileChannel openForWrite(Path file) throws IOException {
-        return FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-    }
-
-    /** Any storage can be a source; this one also counts what is read from it, may give little at a time, or fail. */
-    private static final class MemorySource implements SeekableByteChannel {
-        private final byte[] bytes;
-        private long at;
-        private boolean closed;
-        int maxRead = Integer.MAX_VALUE;
-        long bytesRead;
-        IOException failure;
-
-        MemorySource(byte[] bytes) {
-            this.bytes = bytes;
-        }
-
-        @Override
-        public int read(ByteBuffer dst) throws IOException {
-            if (failure != null) {
-                throw failure;
-            }
-            int count = (int) Math.min(Math.min(dst.remaining(), maxRead), bytes.length - at);
-            if (count <= 0) {
-                return -1;
-            }
-            dst.put(bytes, (int) at, count);
-            at += count;
-            bytesRead += count;
-            return count;
-        }
-
-        @Override
-        public long size() {
-            return bytes.length;
-        }
-
-        @Override
-        public long position() {
-            return at;
-        }
-
-        @Override
-        public SeekableByteChannel position(long position) {
-            at = position;
-            return this;
-        }
-
-        @Override
-        public boolean isOpen() {
-            return !closed;
-        }
-
-        @Override
-        public void close() {
-            closed = true;
-        }
-
-        @Override
-        public int write(ByteBuffer src) {
-            throw new NonWritableChannelException();
-        }
-
-        @Override
-        public SeekableByteChannel truncate(long size) {
-            throw new NonWritableChannelException();
-        }
-    }
-
-    private static final class FailingOutput extends OutputStream {
-        final ByteArrayOutputStream written = new ByteArrayOutputStream();
-        boolean full;
-        boolean closed;
-
-        @Override
-        public void write(int b) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void write(byte[] b, int offset, int length) throws IOException {
-            if (full) {
-                throw new IOException("disk full");
-            }
-            written.write(b, offset, length);
-        }
-
-        @Override
-        public void close() {
-            closed = true;
-        }
     }
 }

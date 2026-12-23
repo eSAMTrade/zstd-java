@@ -184,6 +184,14 @@ ZSTD_JAVA_API int zstd_java_SEARCHLOG_MAX(void) {
     return (int) ZSTD_SEARCHLOG_MAX;
 }
 
+ZSTD_JAVA_API int zstd_java_MINMATCH_MIN(void) {
+    return (int) ZSTD_MINMATCH_MIN;
+}
+
+ZSTD_JAVA_API int zstd_java_MINMATCH_MAX(void) {
+    return (int) ZSTD_MINMATCH_MAX;
+}
+
 ZSTD_JAVA_API int zstd_java_BLOCKSIZE_MAX(void) {
     return (int) ZSTD_BLOCKSIZE_MAX;
 }
@@ -294,19 +302,15 @@ ZSTD_JAVA_API int zstd_java_ps_disable(void) {
     return (int) ZSTD_ps_disable;
 }
 
-ZSTD_JAVA_API int zstd_java_dlm_byCopy(void) {
-    return (int) ZSTD_dlm_byCopy;
-}
 
-
-/* JNI_ZSTD_decompressedSize (jni_zstd.c) verbatim, for FFM. The frame header
- * lives on the C stack, so Java needs no struct layout or buffer, and the
- * size_t return reproduces the JNI narrowing on 32-bit platforms. */
-ZSTD_JAVA_API size_t zstd_java_decompressedSize(const void* buf, size_t bufSize, int magicless) {
+/* The size of the data of a frame, or ZSTD_CONTENTSIZE_UNKNOWN or _ERROR; shared with the JNI
+ * code (jni_zstd.c). The frame header lives on the C stack, so FFM needs no struct layout or
+ * buffer. Not size_t: that would cut sizes from 4 GiB up on 32-bit platforms. */
+ZSTD_JAVA_API unsigned long long zstd_java_decompressedSize(const void* buf, size_t bufSize, int magicless) {
     if (magicless) {
         ZSTD_frameHeader frameHeader;
         if (ZSTD_getFrameHeader_advanced(&frameHeader, buf, bufSize, ZSTD_f_zstd1_magicless) != 0) {
-            return 0;
+            return ZSTD_CONTENTSIZE_ERROR;
         }
         // note that skippable frames must have a magic number, so we don't need to consider that here
         return frameHeader.frameContentSize;
@@ -358,6 +362,32 @@ ZSTD_JAVA_API ZSTD_DDict* zstd_java_createDDict(const void* dict, size_t dictSiz
 }
 
 
+/* Compression with a context made for one call, shared with the JNI code (jni_zstd.c). */
+ZSTD_JAVA_API size_t zstd_java_compress(void* dst, size_t dstCapacity, const void* src, size_t srcSize, int level, int checksum) {
+    ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+    size_t size;
+    if (cctx == NULL) return -ZSTD_error_memory_allocation;
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, checksum);
+    size = ZSTD_compress2(cctx, dst, dstCapacity, src, srcSize);
+    ZSTD_freeCCtx(cctx);
+    return size;
+}
+
+/* ZSTD_decompressStream, shared by the JNI code and FFM. An error leaves zstd inside the frame, in a
+ * state where the next call can give wrong data, or a value that means nothing: hence the reset, so
+ * that the next call starts a frame. The two errors about calls that had nothing to do change nothing. */
+ZSTD_JAVA_API size_t zstd_java_decompressStream(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, size_t* dstPos, const void* src, size_t srcSize, size_t* srcPos) {
+    size_t const result = ZSTD_decompressStream_simpleArgs(dctx, dst, dstCapacity, dstPos, src, srcSize, srcPos);
+    ZSTD_ErrorCode const code = ZSTD_getErrorCode(result);
+    if (code != ZSTD_error_no_error && code != ZSTD_error_noForwardProgress_destFull
+            && code != ZSTD_error_noForwardProgress_inputEmpty) {
+        ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+    }
+    return result;
+}
+
+
 /* Trampolines for the libzstd/libzdict functions the FFM bindings call. Each has
  * the signature of the function it forwards to, under the zstd_java_ prefix. */
 
@@ -374,14 +404,6 @@ ZSTD_JAVA_API size_t zstd_java_trainFromBuffer(void* dictBuffer, size_t dictBuff
 
 ZSTD_JAVA_API size_t zstd_java_trainFromBuffer_legacy(void* dictBuffer, size_t dictBufferCapacity, const void* samplesBuffer, const size_t* samplesSizes, unsigned nbSamples, ZDICT_legacy_params_t parameters) {
     return ZDICT_trainFromBuffer_legacy(dictBuffer, dictBufferCapacity, samplesBuffer, samplesSizes, nbSamples, parameters);
-}
-
-ZSTD_JAVA_API size_t zstd_java_CCtx_loadDictionary(ZSTD_CCtx* cctx, const void* dict, size_t dictSize) {
-    return ZSTD_CCtx_loadDictionary(cctx, dict, dictSize);
-}
-
-ZSTD_JAVA_API size_t zstd_java_CCtx_loadDictionary_advanced(ZSTD_CCtx* cctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType) {
-    return ZSTD_CCtx_loadDictionary_advanced(cctx, dict, dictSize, dictLoadMethod, dictContentType);
 }
 
 ZSTD_JAVA_API size_t zstd_java_CCtx_refCDict(ZSTD_CCtx* cctx, const ZSTD_CDict* cdict) {
@@ -432,14 +454,6 @@ ZSTD_JAVA_API size_t zstd_java_CStreamOutSize(void) {
     return ZSTD_CStreamOutSize();
 }
 
-ZSTD_JAVA_API size_t zstd_java_DCtx_loadDictionary(ZSTD_DCtx* dctx, const void* dict, size_t dictSize) {
-    return ZSTD_DCtx_loadDictionary(dctx, dict, dictSize);
-}
-
-ZSTD_JAVA_API size_t zstd_java_DCtx_loadDictionary_advanced(ZSTD_DCtx* dctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType) {
-    return ZSTD_DCtx_loadDictionary_advanced(dctx, dict, dictSize, dictLoadMethod, dictContentType);
-}
-
 ZSTD_JAVA_API size_t zstd_java_DCtx_refDDict(ZSTD_DCtx* dctx, const ZSTD_DDict* ddict) {
     return ZSTD_DCtx_refDDict(dctx, ddict);
 }
@@ -458,10 +472,6 @@ ZSTD_JAVA_API size_t zstd_java_decompress(void* dst, size_t dstCapacity, const v
 
 ZSTD_JAVA_API size_t zstd_java_decompressDCtx(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, const void* src, size_t srcSize) {
     return ZSTD_decompressDCtx(dctx, dst, dstCapacity, src, srcSize);
-}
-
-ZSTD_JAVA_API size_t zstd_java_decompressStream_simpleArgs(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, size_t* dstPos, const void* src, size_t srcSize, size_t* srcPos) {
-    return ZSTD_decompressStream_simpleArgs(dctx, dst, dstCapacity, dstPos, src, srcSize, srcPos);
 }
 
 ZSTD_JAVA_API size_t zstd_java_DStreamInSize(void) {

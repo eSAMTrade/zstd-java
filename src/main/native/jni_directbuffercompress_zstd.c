@@ -45,7 +45,8 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStrea
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStream
   (JNIEnv *env, jclass obj, jlong stream, jint level) {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDirectBufferCompressingStreamNoFinalizer");
     consumed_id = (*env)->GetFieldID(env, clazz, "consumed", "I");
     produced_id = (*env)->GetFieldID(env, clazz, "produced", "I");
     return ZSTD_initCStream((ZSTD_CStream *)(intptr_t) stream, level);
@@ -59,7 +60,8 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStrea
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStreamWithDict
   (JNIEnv *env, jclass obj, jlong stream, jbyteArray dict, jint dict_size, jint level) {
     size_t result = -ZSTD_error_memory_allocation;
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDirectBufferCompressingStreamNoFinalizer");
     consumed_id = (*env)->GetFieldID(env, clazz, "consumed", "I");
     produced_id = (*env)->GetFieldID(env, clazz, "produced", "I");
     void *dict_buff = (*env)->GetPrimitiveArrayCritical(env, dict, NULL);
@@ -78,10 +80,11 @@ E1:
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStreamNoFinalizer_initCStreamWithFastDict
   (JNIEnv *env, jclass obj, jlong stream, jobject dict) {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDirectBufferCompressingStreamNoFinalizer");
     consumed_id = (*env)->GetFieldID(env, clazz, "consumed", "I");
     produced_id = (*env)->GetFieldID(env, clazz, "produced", "I");
-    jclass dict_clazz = (*env)->GetObjectClass(env, dict);
+    jclass dict_clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdDictCompress");
     jfieldID compress_dict = (*env)->GetFieldID(env, dict_clazz, "nativePtr", "J");
     ZSTD_CDict* cdict = (ZSTD_CDict*)(intptr_t)(*env)->GetLongField(env, dict, compress_dict);
     if (cdict == NULL) return -ZSTD_error_dictionary_wrong;
@@ -103,9 +106,9 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStrea
     jsize src_cap = (*env)->GetDirectBufferCapacity(env, src_buf);
     if (src_size < 0 || src_offset < 0 || src_size > src_cap - src_offset) return -ZSTD_error_srcSize_wrong;
     char *dst_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, dst_buf);
-    if (dst_buf_ptr == NULL) goto E1;
+    if (dst_buf_ptr == NULL && dst_size > 0) goto E1;
     char *src_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, src_buf);
-    if (src_buf_ptr == NULL) goto E1;
+    if (src_buf_ptr == NULL && src_size > 0) goto E1;
 
     ZSTD_outBuffer output = { dst_buf_ptr + dst_offset, dst_size, 0 };
     ZSTD_inBuffer input = { src_buf_ptr + src_offset, src_size, 0 };
@@ -131,7 +134,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStrea
     if (dst_size < 0 || dst_offset < 0 || dst_size > dst_cap - dst_offset) return -ZSTD_error_dstSize_tooSmall;
     char *dst_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, dst_buf);
 
-    if (dst_buf_ptr != NULL) {
+    if (dst_buf_ptr != NULL || dst_size == 0) {
         ZSTD_outBuffer output = { dst_buf_ptr + dst_offset, dst_size, 0 };
         size = ZSTD_endStream((ZSTD_CStream *)(intptr_t) stream, &output);
         (*env)->SetIntField(env, obj, produced_id, output.pos);
@@ -152,7 +155,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdDirectBufferCompressingStrea
     jsize dst_cap = (*env)->GetDirectBufferCapacity(env, dst_buf);
     if (dst_size < 0 || dst_offset < 0 || dst_size > dst_cap - dst_offset) return -ZSTD_error_dstSize_tooSmall;
     char *dst_buf_ptr = (char*)(*env)->GetDirectBufferAddress(env, dst_buf);
-    if (dst_buf_ptr != NULL) {
+    if (dst_buf_ptr != NULL || dst_size == 0) {
         ZSTD_outBuffer output = { dst_buf_ptr + dst_offset, dst_size, 0 };
         size = ZSTD_flushStream((ZSTD_CStream *)(intptr_t) stream, &output);
         (*env)->SetIntField(env, obj, produced_id, output.pos);

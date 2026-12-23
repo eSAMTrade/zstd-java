@@ -17,8 +17,8 @@ endif (JNI_FOUND)
 file(GLOB_RECURSE C_SOURCES RELATIVE ${CMAKE_SOURCE_DIR} "src/*.c"
     "${ZSTD}/lib/common/*.c" "${ZSTD}/lib/compress/*.c" "${ZSTD}/lib/decompress/*.c" "${ZSTD}/lib/dictBuilder/*.c")
 file(GLOB_RECURSE ASM_SOURCES RELATIVE ${CMAKE_SOURCE_DIR} "${ZSTD}/lib/decompress/*.S")
-set(SOURCES ${C_SOURCES} ${ASM_SOURCES}
-    ${ZSTD}/contrib/seekable_format/zstdseek_compress.c ${ZSTD}/contrib/seekable_format/zstdseek_decompress.c)
+# jni_seekable_zstd.c includes zstdseek_decompress.c
+set(SOURCES ${C_SOURCES} ${ASM_SOURCES} ${ZSTD}/contrib/seekable_format/zstdseek_compress.c)
 add_library(zstd-java-${NATIVE_VERSION} SHARED ${SOURCES})
 add_definitions("-DZSTD_MULTITHREAD=1" "-DLIBC_NO_FSEEKO")
 CHECK_C_COMPILER_FLAG(-Oz COMPILER_SUPPORTS_OZ)

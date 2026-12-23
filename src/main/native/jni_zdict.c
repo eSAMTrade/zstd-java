@@ -20,7 +20,7 @@ static size_t trainFromBuffer_level(void *dict_buff, size_t dict_capacity, const
                                                    samples_sizes, num_samples, &params);
 }
 
-JNIEXPORT jlong Java_com_esamtrade_zstd_Zstd_trainFromBuffer0
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_trainFromBuffer0
   (JNIEnv *env, jclass obj, jobjectArray samples, jbyteArray dictBuffer, jboolean legacy, jint compressionLevel) {
     if (dictBuffer == NULL) return -ZSTD_error_dictionary_wrong;
     size_t size = -ZSTD_error_memory_allocation;
@@ -83,7 +83,7 @@ E2: free(samples_sizes);
 E1: return size;
 }
 
-JNIEXPORT jlong Java_com_esamtrade_zstd_Zstd_trainFromBufferDirect0
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_Zstd_trainFromBufferDirect0
   (JNIEnv *env, jclass obj, jobject samples, jintArray sampleSizes, jobject dictBuffer, jboolean legacy, jint compressionLevel) {
 
     size_t size = -ZSTD_error_memory_allocation;

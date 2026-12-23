@@ -13,8 +13,9 @@ tasks.register("generateZstdVersion") {
         val file = outputDir.get().file("com/esamtrade/zstd/util/ZstdVersion.java").asFile
         file.parentFile.mkdirs()
         file.writeText(
-            "package com.esamtrade.zstd.util;\n\npublic class ZstdVersion {\n" +
-                "\tpublic static final String VERSION = \"$zstdVersion\";\n}\n"
+            "package com.esamtrade.zstd.util;\n\npublic final class ZstdVersion {\n" +
+                "\tpublic static final String VERSION = \"$zstdVersion\";\n\n" +
+                "\tprivate ZstdVersion() {\n\t}\n}\n"
         )
     }
 }

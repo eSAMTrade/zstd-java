@@ -76,9 +76,7 @@ public class ZstdDictDecompress extends SharedDictBase {
         }
         init(dict, offset, length, type.value());
 
-        if (nativePtr == 0L) {
-           throw new IllegalStateException("ZSTD_createDDict failed");
-        }
+        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
         // Ensures that even if ZstdDictDecompress is created and published through a race, no thread could observe
         // nativePtr == 0.
         storeFence();
@@ -125,9 +123,7 @@ public class ZstdDictDecompress extends SharedDictBase {
         }
         initDirect(dict, pos, length, byReference ? 1 : 0, type.value());
 
-        if (nativePtr == 0L) {
-           throw new IllegalStateException("ZSTD_createDDict failed");
-        }
+        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
         if (byReference) {
             sharedDict = dict; // ensures the dict is not garbage collected while this object remains
         }

@@ -18,9 +18,7 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
     }
 
     private @Nullable ByteBuffer target;
-
-    /* The ZSTD_CStream as a downcall argument, and the class's only pointer state. */
-    private final @NotNull MemorySegment cstream;
+    private final long stream;
 
     /**
      * This method should flush the buffer and either return the same buffer (but cleared) or a new buffer
@@ -33,15 +31,22 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
     }
 
     public ZstdDirectBufferCompressingStreamNoFinalizer(@NotNull ByteBuffer target, int level) throws IOException {
+        this.target = checkTarget(target);
+        this.level = level;
+        stream = Objects.requireCreated(createCStream(), "ZSTD_createCStream");
+    }
+
+    private static @NotNull ByteBuffer checkTarget(@NotNull ByteBuffer target) {
         if (!target.isDirect()) {
             throw new IllegalArgumentException("Target buffer should be a direct buffer");
         }
-        this.target = target;
-        this.level = level;
-        cstream = ZstdBinding.createCStream();
+        if (target.isReadOnly()) {
+            throw new IllegalArgumentException("Target buffer should be writable");
+        }
+        return target;
     }
 
-    public static int recommendedOutputBufferSize() { return (int) ZstdBinding.cStreamOutSize(); }
+    public static int recommendedOutputBufferSize() { return (int)recommendedCOutSize(); }
 
     private int consumed = 0;
     private int produced = 0;
@@ -51,151 +56,81 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
     private byte @Nullable [] dict = null;
     private @Nullable ZstdDictCompress fastDict = null;
 
-    /* libzstd's size_t* out-params, replacing the C's SetIntField on consumed/produced.
-     * One-element heap arrays: legal pointer arguments under Linker.Option.critical
-     * even though the data buffers here are direct, so no Arena. */
-    private final @NotNull ZstdBinding.SizeTRef dstPos = ZstdBinding.newSizeTRef();
-    private final @NotNull ZstdBinding.SizeTRef srcPos = ZstdBinding.newSizeTRef();
+    private final @NotNull ZstdBinding.SizeTRef dstPos = ZstdBinding.SizeTRef.offHeap();
+    private final @NotNull ZstdBinding.SizeTRef srcPos = ZstdBinding.SizeTRef.offHeap();
 
-    /* The target is a field that flushBuffer normally hands back unchanged, and a caller
-     * compressing in chunks normally reuses one source buffer - so wrapping either fresh
-     * on every call builds a MemorySegment per call for an identical result. Keep the
-     * last wrapper for each and reuse it while the buffer is the same object.
-     *
-     * Two slots where ZstdOutputStreamNoFinalizer needs one: its destination is the
-     * stream's own pooled array, wrapped once in the constructor, so only the caller's
-     * source varies. Here flushBuffer may swap the target, so both sides can.
-     *
-     * Cleared in close(), so neither buffer is pinned past it. */
-    private @Nullable ByteBuffer lastTarget;
-    private @Nullable MemorySegment lastTargetSegment;
-    private @Nullable ByteBuffer lastSource;
-    private @Nullable MemorySegment lastSourceSegment;
-
-    /* A cached segment has to outlive the positions it was built from, so it spans the
-     * whole capacity - duplicate().clear() on a miss, which is what the call sites then
-     * address with absolute end offsets, the span C gets from GetDirectBufferAddress and
-     * GetDirectBufferCapacity. Keyed on identity: a segment belongs to one buffer object. */
-    private @NotNull MemorySegment targetSegment(@NotNull ByteBuffer dst) {
-        MemorySegment cached = lastTargetSegment;
-        if (dst != lastTarget || cached == null) {
-            cached = MemorySegment.ofBuffer(dst.duplicate().clear());
-            lastTargetSegment = cached;
-            lastTarget = dst;
-        }
-        return cached;
+    private static long recommendedCOutSize() {
+        return ZstdBinding.cStreamOutSize();
     }
-
-    private @NotNull MemorySegment sourceSegment(@NotNull ByteBuffer src) {
-        MemorySegment cached = lastSourceSegment;
-        if (src != lastSource || cached == null) {
-            cached = MemorySegment.ofBuffer(src.duplicate().clear());
-            lastSourceSegment = cached;
-            lastSource = src;
-        }
-        return cached;
+    private static long createCStream() {
+        return ZstdBinding.createCStream().address();
     }
-
-    /* Minus the jfieldID caching: consumed/produced are plain field assignments here. */
-    private long initCStream(int level) {
-        return ZstdBinding.initCStream(cstream, level);
+    private static long  freeCStream(long ctx) {
+        return ZstdBinding.freeCStream(MemorySegment.ofAddress(ctx));
     }
-
-    /* The C ignores what the reset and the parameter set return; kept as is. */
-    private long initCStreamWithDict(byte @NotNull [] dict, int dictSize, int level) {
-        ZstdBinding.resetCCtx(cstream, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        ZstdBinding.setCCtxParameter(cstream, ZstdBinding.ZSTD_C_COMPRESSION_LEVEL, level);
-        return ZstdBinding.loadDictionary(cstream, MemorySegment.ofArray(dict), dictSize);
+    private long initCStream(long ctx, int level) {
+        return ZstdBinding.initCStream(MemorySegment.ofAddress(ctx), level);
     }
-
-    /* nativePtr() replaces the C's GetLongField on the dict; a closed one is null and
-     * is rejected here rather than reaching libzstd, as in the C. */
-    private long initCStreamWithFastDict(@NotNull ZstdDictCompress dict) {
-        long cdict = dict.nativePtr();
-        if (cdict == 0) {
-            return -ZstdBinding.ZSTD_ERROR_DICTIONARY_WRONG;
-        }
-        ZstdBinding.resetCCtx(cstream, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
-        return ZstdBinding.refCDict(cstream, MemorySegment.ofAddress(cdict));
+    private long initCStreamWithDict(long ctx, byte @NotNull [] dict, int dict_size, int level) {
+        ZstdBinding.setCCtxParameter(MemorySegment.ofAddress(ctx), ZstdBinding.ZSTD_C_COMPRESSION_LEVEL, level);
+        return Zstd.loadDictCompress(ctx, dict, dict_size);
     }
-
-    /* The C's ZSTD_compressStream / ZSTD_flushStream / ZSTD_endStream take
-     * ZSTD_outBuffer* / ZSTD_inBuffer*, and a struct has to live off-heap - an Arena
-     * per stream for what is otherwise a copy-free class. Each is one
-     * ZSTD_compressStream2 call with ZSTD_e_continue / _flush / _end, which the
-     * _simpleArgs variant reaches with the buffers as plain arguments. Two of them
-     * post-process the return value, and neither difference is visible here:
-     * ZSTD_compressStream returns a next-input hint rather than the bytes remaining to
-     * flush, which compress() only tests with Zstd.isError; and ZSTD_endStream adds the
-     * unwritten block header and checksum, a sharper estimate that is zero on exactly
-     * the same calls, since libzstd returns 0 for ZSTD_e_end iff the frame is complete.
-     *
-     * dstEnd / srcEnd are absolute end offsets rather than lengths, because the cached
-     * segments span the whole capacity - the same convention as the C's ptr + offset
-     * with a length, and the one the other FFM classes use. */
-    private long compressDirectByteBuffer(@NotNull ByteBuffer dst, int dstOffset, int dstSize,
-                                          @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        /* jni_directbuffercompress_zstd.c:101-104. Its GetDirectBufferAddress NULL
-         * checks have no analogue - they guarded against a non-direct buffer, which the
-         * isDirect() checks below rule out. */
-        int dstEnd = dstOffset + dstSize;
-        if (dstEnd > dst.capacity()) {
-            return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        }
-        int srcEnd = srcOffset + srcSize;
-        if (srcEnd > src.capacity()) {
-            return -ZstdBinding.ZSTD_ERROR_SRC_SIZE_WRONG;
-        }
-
+    private long initCStreamWithFastDict(long ctx, @NotNull ZstdDictCompress dict) {
+        return Zstd.loadFastDictCompress(ctx, dict);
+    }
+    private long compressDirectByteBuffer(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
         dstPos.set(dstOffset);
         srcPos.set(srcOffset);
-        long result = ZstdBinding.compressStream2(
-                cstream,
-                targetSegment(dst), dstEnd, dstPos.segment,
-                sourceSegment(src), srcEnd, srcPos.segment,
-                ZstdBinding.ZSTD_E_CONTINUE);
-        consumed = (int) srcPos.get() - srcOffset;
+        long result = ZstdBinding.compressStream2(MemorySegment.ofAddress(ctx), ZstdBinding.whole(dst), dstOffset + dstSize, dstPos,
+                ZstdBinding.whole(src), srcOffset + srcSize, srcPos, ZstdBinding.ZSTD_E_CONTINUE);
         produced = (int) dstPos.get() - dstOffset;
+        consumed = (int) srcPos.get() - srcOffset;
         return result;
     }
+    private long flushStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize) {
+        return drainStream(ctx, dst, dstOffset, dstSize, ZstdBinding.ZSTD_E_FLUSH);
+    }
+    private long endStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize) {
+        return drainStream(ctx, dst, dstOffset, dstSize, ZstdBinding.ZSTD_E_END);
+    }
 
-    /* The C's flushStream and endStream, which differ only in the directive: an empty
-     * input, so libzstd drains what it already buffered. Neither sets `consumed`. */
-    private long drainStream(@NotNull ByteBuffer dst, int dstOffset, int dstSize, int endOp) {
-        int dstEnd = dstOffset + dstSize;
-        if (dstEnd > dst.capacity()) {
-            return -ZstdBinding.ZSTD_ERROR_DST_SIZE_TOO_SMALL;
-        }
-
+    private long drainStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize, int endOp) {
         dstPos.set(dstOffset);
         srcPos.set(0);
-        long result = ZstdBinding.compressStream2(
-                cstream,
-                targetSegment(dst), dstEnd, dstPos.segment,
-                MemorySegment.NULL, 0L, srcPos.segment,
-                endOp);
+        long needed = ZstdBinding.compressStream2(MemorySegment.ofAddress(ctx), ZstdBinding.whole(dst), dstOffset + dstSize, dstPos,
+                MemorySegment.NULL, 0, srcPos, endOp);
         produced = (int) dstPos.get() - dstOffset;
-        return result;
+        return needed;
     }
 
     public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(byte @NotNull [] dict) {
-        if (initialized) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
+        checkCanSetDict();
         this.dict = dict;
-        this.fastDict = null;
+        releaseFastDict();
         return this;
     }
 
-    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) {
+    private void checkCanSetDict() {
+        if (closed) {
+            throw new IllegalStateException("Stream closed");
+        }
         if (initialized) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        this.dict = null;
-        dict.acquireSharedLock();
-        if (this.fastDict != null) {
-            this.fastDict.releaseSharedLock();
+    }
+
+    private void releaseFastDict() {
+        if (fastDict != null) {
+            fastDict.releaseSharedLock();
+            fastDict = null;
         }
+    }
+
+    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) {
+        checkCanSetDict();
+        dict.acquireSharedLock();
+        this.dict = null;
+        releaseFastDict();
         this.fastDict = dict;
         return this;
     }
@@ -211,41 +146,38 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
             long result = 0;
             ZstdDictCompress fastDict = this.fastDict;
             if (fastDict != null) {
-                result = initCStreamWithFastDict(fastDict);
+                result = initCStreamWithFastDict(stream, fastDict);
             } else if (dict != null) {
-                result = initCStreamWithDict(dict, dict.length, level);
+                result = initCStreamWithDict(stream, dict, dict.length, level);
             } else {
-                result = initCStream(level);
+                result = initCStream(stream, level);
             }
-            if (Zstd.isError(result)) {
-                throw new ZstdIOException(result);
-            }
+            ZstdIOException.check(result);
             initialized = true;
         }
         while (source.hasRemaining()) {
-            ByteBuffer target = this.target;
-            if (target == null || closed) {
-                throw new IOException("Stream closed");
-            }
             if (!target.hasRemaining()) {
-                target = flushBuffer(target);
-                this.target = target;
-                if (closed) {
-                    throw new IOException("Stream closed");
-                }
-                if (!target.isDirect()) {
-                    throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                }
-                if (!target.hasRemaining()) {
-                    throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                }
+                flushTarget(true);
             }
-            long result = compressDirectByteBuffer(target, target.position(), target.remaining(), source, source.position(), source.remaining());
-            if (Zstd.isError(result)) {
-                throw new ZstdIOException(result);
-            }
+            long result = compressDirectByteBuffer(stream, target, target.position(), target.remaining(), source, source.position(), source.remaining());
+            ZstdIOException.check(result);
             target.position(target.position() + produced);
             source.position(source.position() + consumed);
+        }
+    }
+
+    /** Hands the target over to flushBuffer, which can also close this stream, and takes the next one. */
+    private void flushTarget(boolean moreToWrite) throws IOException {
+        ByteBuffer next = flushBuffer(target);
+        if (closed) {
+            if (moreToWrite) {
+                throw new IOException("Stream closed");
+            }
+            return;
+        }
+        target = checkTarget(next);
+        if (moreToWrite && !target.hasRemaining()) {
+            throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
         }
     }
 
@@ -257,24 +189,10 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
         if (initialized) {
             long needed;
             do {
-                ByteBuffer target = this.target;
-                if (target == null || closed) {
-                    throw new IOException("Stream closed");
-                }
-                needed = drainStream(target, target.position(), target.remaining(), ZstdBinding.ZSTD_E_FLUSH);
-                if (Zstd.isError(needed)) {
-                    throw new ZstdIOException(needed);
-                }
+                needed = flushStream(stream, target, target.position(), target.remaining());
+                ZstdIOException.check(needed);
                 target.position(target.position() + produced);
-                target = flushBuffer(target);
-                this.target = target;
-                if (!target.isDirect()) {
-                    throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                }
-                if (needed > 0 && !target.hasRemaining()) {
-                    // don't check on the first iteration of the loop
-                    throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                }
+                flushTarget(needed > 0);
             }
             while (needed > 0);
         }
@@ -287,42 +205,21 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
                 if (initialized) {
                     long needed;
                     do {
-                        ByteBuffer target = this.target;
-                        if (target == null || closed) {
-                            throw new IOException("Stream closed");
-                        }
-                        needed = drainStream(target, target.position(), target.remaining(), ZstdBinding.ZSTD_E_END);
-                        if (Zstd.isError(needed)) {
-                            throw new ZstdIOException(needed);
-                        }
+                        needed = endStream(stream, target, target.position(), target.remaining());
+                        ZstdIOException.check(needed);
                         target.position(target.position() + produced);
-                        target = flushBuffer(target);
-                        this.target = target;
-                        if (!target.isDirect()) {
-                            throw new IllegalArgumentException("Target buffer should be a direct buffer");
-                        }
-                        if (needed > 0 && !target.hasRemaining()) {
-                            throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
-                        }
+                        flushTarget(needed > 0);
                     } while (needed > 0);
                 }
             }
             finally {
                 if (!closed) {
-                    ZstdBinding.freeCStream(cstream);
+                    freeCStream(stream);
                 }
                 closed = true;
                 initialized = false;
                 target = null; // help GC with realizing the buffer can be released
-                // and do not let the segment cache keep either buffer alive past close()
-                lastTarget = null;
-                lastTargetSegment = null;
-                lastSource = null;
-                lastSourceSegment = null;
-                if (fastDict != null) {
-                    fastDict.releaseSharedLock();
-                }
-                fastDict = null;
+                releaseFastDict();
                 dict = null;
             }
         }

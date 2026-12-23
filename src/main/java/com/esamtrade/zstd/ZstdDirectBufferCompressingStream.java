@@ -15,7 +15,7 @@ public class ZstdDirectBufferCompressingStream implements Closeable, Flushable {
     }
 
     ZstdDirectBufferCompressingStreamNoFinalizer inner;
-    private boolean finalize;
+    private boolean finalize = true;
 
     /**
      * This method should flush the buffer and either return the same buffer (but cleared) or a new buffer

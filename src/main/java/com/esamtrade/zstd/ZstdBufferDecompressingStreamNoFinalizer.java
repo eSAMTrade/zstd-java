@@ -16,7 +16,7 @@ public class ZstdBufferDecompressingStreamNoFinalizer extends BaseZstdBufferDeco
         if (source.isDirect()) {
             throw new IllegalArgumentException("Source buffer should be a non-direct buffer");
         }
-        stream = createDStream();
+        stream = Objects.requireCreated(createDStream(), "ZSTD_createDStream");
         initDStream(stream);
     }
 
@@ -48,10 +48,7 @@ public class ZstdBufferDecompressingStreamNoFinalizer extends BaseZstdBufferDeco
         if (!src.hasArray()) {
             throw new IllegalArgumentException("provided source ByteBuffer lacks array");
         }
-        if (!dst.hasArray()) {
-            throw new IllegalArgumentException("provided destination ByteBuffer lacks array");
-        }
-        byte[] targetArr = dst.array();
+        byte[] targetArr = dst.array(); // neither direct nor read-only, so it has one
         byte[] sourceArr = src.array();
 
         // We are interested in array data corresponding to the pos represented by the ByteBuffer view.

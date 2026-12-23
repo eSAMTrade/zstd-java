@@ -8,6 +8,10 @@
 static jfieldID consumed_id;
 static jfieldID produced_id;
 
+/* Defined in ffm_zstd.c, which FFM calls directly. */
+size_t zstd_java_decompressStream(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, size_t* dstPos,
+                                  const void* src, size_t srcSize, size_t* srcPos);
+
 /*
  * Class:     com_esamtrade_zstd_ZstdBufferDecompressingStreamNoFinalizer
  * Method:    recommendedDOutSizeNative
@@ -44,7 +48,8 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdBufferDecompressingStreamNoF
  */
 JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdBufferDecompressingStreamNoFinalizer_initDStreamNative
   (JNIEnv *env, jclass obj, jlong stream) {
-    jclass clazz = (*env)->GetObjectClass(env, obj);
+    // Not GetObjectClass: a subclass can have a field with the same name, and the ids are for all objects.
+    jclass clazz = (*env)->FindClass(env, "com/esamtrade/zstd/ZstdBufferDecompressingStreamNoFinalizer");
     consumed_id = (*env)->GetFieldID(env, clazz, "consumed", "I");
     produced_id = (*env)->GetFieldID(env, clazz, "produced", "I");
     return ZSTD_initDStream((ZSTD_DCtx *)(intptr_t) stream);
@@ -68,19 +73,19 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdBufferDecompressingStreamNoF
     if (dst_size > (*env)->GetArrayLength(env, dst) - dst_offset) return -ZSTD_error_dstSize_tooSmall;
 
     size_t size = -ZSTD_error_memory_allocation;
+    size_t src_pos = 0;
+    size_t dst_pos = 0;
     char *dst_buf_ptr = (char*)(*env)->GetPrimitiveArrayCritical(env, dst, NULL);
     if (dst_buf_ptr == NULL) goto E1;
     char *src_buf_ptr = (char*)(*env)->GetPrimitiveArrayCritical(env, src, NULL);
     if (src_buf_ptr == NULL) goto E2;
 
-    ZSTD_outBuffer output = { dst_buf_ptr + dst_offset, dst_size, 0};
-    ZSTD_inBuffer input = { src_buf_ptr + src_offset, src_size, 0};
-
-    size = ZSTD_decompressStream((ZSTD_DCtx *)(intptr_t) stream, &output, &input);
+    size = zstd_java_decompressStream((ZSTD_DCtx *)(intptr_t) stream, dst_buf_ptr + dst_offset, dst_size, &dst_pos,
+                                      src_buf_ptr + src_offset, src_size, &src_pos);
 
     (*env)->ReleasePrimitiveArrayCritical(env, src, src_buf_ptr, JNI_ABORT);
 E2: (*env)->ReleasePrimitiveArrayCritical(env, dst, dst_buf_ptr, 0);
-    (*env)->SetIntField(env, obj, consumed_id, input.pos);
-    (*env)->SetIntField(env, obj, produced_id, output.pos);
+    (*env)->SetIntField(env, obj, consumed_id, src_pos);
+    (*env)->SetIntField(env, obj, produced_id, dst_pos);
 E1: return size;
 }

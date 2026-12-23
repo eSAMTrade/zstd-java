@@ -15,17 +15,18 @@ import java.nio.ByteBuffer;
  * OutputStream filter that compresses the data using Zstd compression.
  *
  */
+
 public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
 
     static {
         Native.load();
     }
 
-    /* Opaque pointer to Zstd context object. Kept because many Zstd.* methods called
-     * below still take the pointer as a long. */
+    /* Opaque pointer to Zstd context object */
     private final long stream;
-    /* The same pointer, as a downcall argument */
-    private final @NotNull MemorySegment cstream;
+    // Source and Destination positions
+    private long srcPos = 0;
+    private long dstPos = 0;
     private final @NotNull BufferPool bufferPool;
     private final @NotNull ByteBuffer dstByteBuffer;
     private final byte @NotNull [] dst;
@@ -38,66 +39,21 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
     // keep the active dict from GC
     private @Nullable ZstdDictCompress active_dict;
 
-    /* libzstd takes `dst` as a plain pointer, and a downcall can only pass a byte[]
-     * as one by wrapping it in a MemorySegment. The wrapper is an allocation (see
-     * segmentOf below), but `dst` never changes, so it is built once here. */
-    private final @NotNull MemorySegment dstSegment;
-
-    /* The two size_t* in/out parameters: libzstd writes back through them how much
-     * it produced and how far it got through the input. C passes `&dstPos`, and Java
-     * cannot take the address of a field, so each value lives in a one-element array -
-     * an object whose single element has an address the downcall can hand over and
-     * libzstd can write through. Heap arrays rather than off-heap slots: under
-     * Linker.Option.critical a heap segment is a legal pointer argument, so this
-     * stream needs no native memory and therefore no Arena at all. */
-    private final @NotNull ZstdBinding.SizeTRef dstPos = ZstdBinding.newSizeTRef();
-    private final @NotNull ZstdBinding.SizeTRef srcPos = ZstdBinding.newSizeTRef();
-
-    /* The smaller the chunks a caller feeds, the more write() calls it makes - and
-     * the likelier every one of them hands over the same source array. Wrapping it
-     * fresh each time would allocate a MemorySegment per call for an identical
-     * result, so keep the last wrapper and reuse it while the array is unchanged. */
-    private byte @Nullable [] lastSrcArray;
-    private @Nullable MemorySegment lastSrcSegment;
-
+    /* Arrays are for the JNI functions: see ZstdBinding.MAX_CRITICAL_DECOMPRESS. */
     public static long recommendedCOutSize() {
         return ZstdBinding.cStreamOutSize();
     }
-
-    private long resetCStream() {
-        return ZstdBinding.resetCCtx(cstream, ZstdBinding.ZSTD_RESET_SESSION_ONLY);
+    private static long createCStream() {
+        return ZstdBinding.createCStream().address();
     }
-
-    /* The compressor will try to fill the dstSegment. On return dstPos is how many
-     * bytes libzstd produced and srcPos how far it got through the input. */
-    private long compressStream2(@NotNull MemorySegment src, long srcSize, long srcPosition, int endOp) {
-        dstPos.set(0);
-        srcPos.set(srcPosition);
-        return ZstdBinding.compressStream2(
-                cstream,
-                dstSegment, dstCapacity, dstPos.segment,
-                src, srcSize, srcPos.segment,
-                endOp);
+    private static long  freeCStream(long ctx) {
+        return ZstdBinding.freeCStream(MemorySegment.ofAddress(ctx));
     }
+    private native long resetCStream(long ctx);
+    private native long compressStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size, byte @NotNull [] src, int src_size);
+    private native long flushStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size);
+    private native long endStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size);
 
-    /* endStream / flushStream in the JNI build: an empty input, so libzstd only
-     * drains what it already buffered. */
-    private long drainStream(int endOp) {
-        return compressStream2(MemorySegment.NULL, 0L, 0L, endOp);
-    }
-
-    /* Keyed on array identity, not equality: a segment is bound to one specific
-     * array object. A hit is a field load and a reference compare; a miss costs
-     * what wrapping without a cache would have cost anyway. */
-    private @NotNull MemorySegment segmentOf(byte @NotNull [] src) {
-        MemorySegment cached = lastSrcSegment;
-        if (src != lastSrcArray || cached == null) {
-            cached = MemorySegment.ofArray(src);
-            lastSrcSegment = cached;
-            lastSrcArray = src;
-        }
-        return cached;
-    }
 
     /**
      * create a new compressing OutputStream
@@ -134,15 +90,13 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
      */
     public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull BufferPool bufferPool) throws IOException {
         super(outStream);
-        // create compression context
-        this.cstream = ZstdBinding.createCStream();
-        this.stream = cstream.address();
         this.bufferPool = bufferPool;
         this.dstByteBuffer = Zstd.getArrayBackedBuffer(bufferPool, (int) recommendedCOutSize());
+        // create compression context, after what can fail
+        this.stream = Objects.requireCreated(createCStream(), "ZSTD_createCStream");
         this.dst = dstByteBuffer.array();
         this.dstOffset = dstByteBuffer.arrayOffset() + dstByteBuffer.position();
         this.dstCapacity = dstByteBuffer.remaining();
-        this.dstSegment = MemorySegment.ofBuffer(dstByteBuffer);
     }
 
     /**
@@ -157,10 +111,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionChecksums(stream, useChecksums);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionChecksums(stream, useChecksums));
         return this;
     }
 
@@ -176,10 +127,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionLevel(stream, level);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionLevel(stream, level));
         return this;
     }
 
@@ -195,10 +143,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionLong(stream, windowLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionLong(stream, windowLog));
         return this;
     }
 
@@ -214,17 +159,14 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionWorkers(stream, n);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionWorkers(stream, n));
         return this;
     }
 
     /**
      * Advanced Compression Option: Set the amount of data reloaded from the
      * previous job.
-     *
+     * 
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
     public synchronized @NotNull ZstdOutputStreamNoFinalizer setOverlapLog(int overlapLog) throws IOException {
@@ -234,16 +176,13 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionOverlapLog(stream, overlapLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionOverlapLog(stream, overlapLog));
         return this;
     }
 
     /**
      * Advanced Compression Option: Set the size of each compression job. Only applies when multi
-     * threaded compression is enabled.
+     * threaded compression is enabled. 
      *
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
@@ -254,10 +193,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionJobSize(stream, jobSize);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionJobSize(stream, jobSize));
         return this;
     }
 
@@ -273,15 +209,12 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionTargetLength(stream, targetLength);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionTargetLength(stream, targetLength));
         return this;
     }
 
     /**
-     * Advanced Compression Option: Set the minimum match length.
+     * Advanced Compression Option: Set the minimum match length. 
      *
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
@@ -292,17 +225,14 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionMinMatch(stream, minMatch);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionMinMatch(stream, minMatch));
         return this;
     }
 
     /**
      * Advanced Compression Option: Set the maximum number of searches in a hash chain or a binary
-     * tree using logarithmic scale.
-     *
+     * tree using logarithmic scale. 
+     * 
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
     public synchronized @NotNull ZstdOutputStreamNoFinalizer setSearchLog(int searchLog) throws IOException {
@@ -312,17 +242,14 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionSearchLog(stream, searchLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionSearchLog(stream, searchLog));
         return this;
     }
 
     /**
      * Advanced Compression Option: Set the maximum number of bits for the secondary search
      * structure.
-     *
+     * 
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
     public synchronized @NotNull ZstdOutputStreamNoFinalizer setChainLog(int chainLog) throws IOException {
@@ -332,15 +259,12 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionChainLog(stream, chainLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionChainLog(stream, chainLog));
         return this;
     }
 
     /**
-     * Advanced Compression Option: Set the maximum number of bits for a hash table.
+     * Advanced Compression Option: Set the maximum number of bits for a hash table. 
      *
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
@@ -351,10 +275,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionHashLog(stream, hashLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionHashLog(stream, hashLog));
         return this;
     }
 
@@ -370,16 +291,13 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionWindowLog(stream, windowLog);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionWindowLog(stream, windowLog));
         return this;
     }
 
     /**
      * Advanced Compression Option: Set the strategy used by a match finder.
-     *
+     * 
      * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
      */
     public synchronized @NotNull ZstdOutputStreamNoFinalizer setStrategy(int strategy) throws IOException {
@@ -389,10 +307,7 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.setCompressionStrategy(stream, strategy);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
-        }
+        ZstdIOException.check(Zstd.setCompressionStrategy(stream, strategy));
         return this;
     }
 
@@ -420,9 +335,10 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (!frameClosed) {
             throw new IllegalStateException("Change of parameter on initialized stream");
         }
-        int size = Zstd.loadDictCompress(stream, dict, dict.length);
-        if (Zstd.isError(size)) {
-            throw new ZstdIOException(size);
+        ZstdIOException.check(Zstd.loadDictCompress(stream, dict, dict.length));
+        if (active_dict != null) {
+            active_dict.releaseSharedLock();
+            active_dict = null;
         }
         return this;
     }
@@ -438,18 +354,16 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
             dict.acquireSharedLock();
         }
         int size = Zstd.loadFastDictCompress(stream, dict);
-        if (Zstd.isError(size)) {
-            if (dict != null) {
-                dict.releaseSharedLock();
-            }
-            throw new ZstdIOException(size);
+        // Of the two dicts only one is used from now on. A reference to it keeps it from being garbage collected.
+        ZstdDictCompress unused = dict;
+        if (!Zstd.isError(size)) {
+            unused = active_dict;
+            active_dict = dict;
         }
-        // release the shared lock on the previously used dict (if any)
-        if (active_dict != null) {
-            active_dict.releaseSharedLock();
+        if (unused != null) {
+            unused.releaseSharedLock();
         }
-        // keep the dict alive so it's not garbage collected
-        active_dict = dict;
+        ZstdIOException.check(size);
         return this;
     }
 
@@ -462,27 +376,18 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
             throw new IOException("StreamClosed");
         }
         if (frameClosed) {
-            long size = resetCStream();
-            if (Zstd.isError(size)) {
-                throw new ZstdIOException(size);
-            }
+            long size = resetCStream(this.stream);
+            ZstdIOException.check(size);
             frameClosed = false;
             frameStarted = true;
         }
-        // srcSize is an absolute end offset, not a length: libzstd is handed the
-        // whole array, with srcSize = offset + len and srcPos = offset.
         int srcSize = offset + len;
-        MemorySegment srcSegment = segmentOf(src);
-        long srcPosition = offset;
-        while (srcPosition < srcSize && !isClosed) {
-            long size = compressStream2(srcSegment, srcSize, srcPosition, ZstdBinding.ZSTD_E_CONTINUE);
-            if (Zstd.isError(size)) {
-                throw new ZstdIOException(size);
-            }
-            srcPosition = srcPos.get();
-            long dstPosition = dstPos.get();
-            if (dstPosition > 0) {
-                out.write(dst, dstOffset, (int) dstPosition);
+        srcPos = offset;
+        while (srcPos < srcSize && !isClosed) {
+            long size = compressStream(stream, dst, dstOffset, dstCapacity, src, srcSize);
+            ZstdIOException.check(size);
+            if (dstPos > 0) {
+                out.write(dst, dstOffset, (int) dstPos);
             }
         }
     }
@@ -505,26 +410,22 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
                 // compress the remaining output and close the frame
                 long size;
                 do {
-                    size = drainStream(ZstdBinding.ZSTD_E_END);
-                    if (Zstd.isError(size)) {
-                        throw new ZstdIOException(size);
-                    }
-                    out.write(dst, dstOffset, (int) dstPos.get());
+                    size = endStream(stream, dst, dstOffset, dstCapacity);
+                    ZstdIOException.check(size);
+                    out.write(dst, dstOffset, (int) dstPos);
                 } while (size > 0 && !isClosed);
                 frameClosed = true;
             } else {
                 // compress the remaining input
                 long size;
                 do {
-                    size = drainStream(ZstdBinding.ZSTD_E_FLUSH);
-                    if (Zstd.isError(size)) {
-                        throw new ZstdIOException(size);
-                    }
-                    out.write(dst, dstOffset, (int) dstPos.get());
+                    size = flushStream(stream, dst, dstOffset, dstCapacity);
+                    ZstdIOException.check(size);
+                    out.write(dst, dstOffset, (int) dstPos);
                 } while (size > 0 && !isClosed);
             }
-            out.flush();
         }
+        out.flush(); // also when there is nothing to compress: it can have data of its own
     }
 
 
@@ -541,44 +442,36 @@ public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
         if (isClosed) {
             return;
         }
-        try {
+        // The parent is closed also when writing to it fails, but before the finally below, as always.
+        try (OutputStream parent = closeParentStream ? out : null) {
             long size;
             // Closing the stream withouth before writing anything
             // should still produce valid zstd frame. So reset the
             // stream to start a frame if no frame was ever started.
             if (!frameStarted) {
-                size = resetCStream();
-                if (Zstd.isError(size)) {
-                    throw new ZstdIOException(size);
-                }
+                size = resetCStream(this.stream);
+                ZstdIOException.check(size);
                 frameClosed = false;
             }
             // compress the remaining input and close the frame
             if (!frameClosed) {
                 do {
-                    size = drainStream(ZstdBinding.ZSTD_E_END);
-                    if (Zstd.isError(size)) {
-                        throw new ZstdIOException(size);
-                    }
-                    out.write(dst, dstOffset, (int) dstPos.get());
+                    size = endStream(stream, dst, dstOffset, dstCapacity);
+                    ZstdIOException.check(size);
+                    out.write(dst, dstOffset, (int) dstPos);
                 } while (size > 0 && !isClosed);
-            }
-            if (closeParentStream) {
-                out.close();
             }
         } finally {
             if (!isClosed) {
                 // release the resources even if underlying stream throw an exception
+                isClosed = true;
+                // First of all: it waits for the workers of a frame that did not end, and they use the dictionary.
+                freeCStream(stream);
                 if (active_dict != null) {
                     active_dict.releaseSharedLock();
                     active_dict = null;
                 }
-                isClosed = true;
                 bufferPool.release(dstByteBuffer);
-                ZstdBinding.freeCStream(cstream);
-                // do not keep the caller's last source array alive past close()
-                lastSrcArray = null;
-                lastSrcSegment = null;
             }
         }
     }

@@ -67,6 +67,12 @@ abstract class NativeBuild @Inject constructor(private val exec: ExecOperations)
         val src = sourceDir.get().asFile
         val os = targetOs.get()
         val include = File(jdkHome.get(), "include")
+        // The jni.h of the JDKs without a 32-bit port (24+) sets the calling convention itself, and not to the
+        // one of a 32-bit JVM on Windows: such a library compiles, but breaks the stack at its first JNI call.
+        if (os == "win" && targetArch.get() == "x86" && "#define JNICALL" in File(include, "jni.h").readText()) {
+            throw GradleException("${include.path} is of a JDK that has no x86 port. " +
+                "Set -PjniHome to a JDK for Windows x86, such as 11")
+        }
         val includes = mutableListOf("-I$include")
         // Cross builds use the JDK of another OS: its jni_md.h fits every LP64 and ILP32 Unix.
         val platformInclude = File(include, os).takeIf { it.isDirectory } ?: File(include, "linux")
@@ -112,6 +118,7 @@ abstract class NativeBuild @Inject constructor(private val exec: ExecOperations)
 
         val sources = (src.walkTopDown().toList() + zstdSources)
             .filter { it.isFile && (it.extension == "c" || it.extension == "S") }
+            .filter { it.name != "zstdseek_decompress.c" } // jni_seekable_zstd.c includes it
             .map { it.absolutePath }
             .sorted()
         // CC may carry flags, such as --target and --sysroot for clang
