@@ -5,7 +5,6 @@ import com.esamtrade.zstd.Zstd;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
@@ -30,14 +29,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Finding and loading the native library, each time in a class loader of its own, as if in a new JVM. */
 class NativeTest {
 
+    private static final boolean IS_WINDOWS = System.getProperty("os.name").startsWith("Win");
     private static final String RESOURCE = resourceName();
     private static final URL LIBRARY = Native.class.getResource(RESOURCE);
 
     private Properties properties;
+    private Path dir;
 
     @BeforeEach
-    void saveProperties() {
+    void saveProperties() throws IOException {
         properties = (Properties) System.getProperties().clone();
+        dir = Files.createTempDirectory("zstd-java-test");
     }
 
     @AfterEach
@@ -45,10 +47,32 @@ class NativeTest {
         System.setProperties(properties);
     }
 
+    /** Not a TempDir of JUnit: Windows cannot delete a library that is loaded, and it is until a GC finds its class loader. */
+    @AfterEach
+    void deleteFiles() throws InterruptedException {
+        boolean deleted = delete(dir.toFile());
+        for (int attempt = 0; !deleted && attempt < 10; attempt++) {
+            System.gc();
+            Thread.sleep(50);
+            deleted = delete(dir.toFile());
+        }
+        assertTrue(deleted || IS_WINDOWS, dir + " stays");
+    }
+
+    private static boolean delete(File file) {
+        File[] files = file.listFiles();
+        if (files != null) {
+            for (File inside : files) {
+                delete(inside);
+            }
+        }
+        return file.delete();
+    }
+
     // ---------------------------------------------------------------- loading
 
     @Test
-    void theLibraryIsUnpackedInTheFolderAskedForAndDeleted(@TempDir Path dir) throws Throwable {
+    void theLibraryIsUnpackedInTheFolderAskedForAndDeleted() throws Throwable {
         System.setProperty("ZstdTempFolder", dir.toString());
         try (Library library = new Library()) {
             assertFalse(library.isLoaded());
@@ -57,13 +81,13 @@ class NativeTest {
             library.load(); // once is enough
             assertEquals(128 << 10, library.zstd().getMethod("blockSizeMax").invoke(null));
         }
-        if (!System.getProperty("os.name").startsWith("Win")) {
+        if (!IS_WINDOWS) {
             assertEquals(0, dir.toFile().list().length);
         }
     }
 
     @Test
-    void aFolderThatDoesNotExistIsAnError(@TempDir Path dir) throws Exception {
+    void aFolderThatDoesNotExistIsAnError() throws Exception {
         System.setProperty("ZstdTempFolder", dir.resolve("none").toString());
         try (Library library = new Library()) {
             assertTrue(assertThrows(ExceptionInInitializerError.class, library::load).getMessage().startsWith("Cannot unpack"));
@@ -72,7 +96,7 @@ class NativeTest {
     }
 
     @Test
-    void aPathThatIsGivenIsTheOnlyOneTried(@TempDir Path dir) throws Throwable {
+    void aPathThatIsGivenIsTheOnlyOneTried() throws Throwable {
         Path file = dir.resolve(new File(RESOURCE).getName());
         try (InputStream in = LIBRARY.openStream()) {
             Files.copy(in, file);
@@ -101,7 +125,7 @@ class NativeTest {
 
     /** Scenario: the resource is there but is not a library. */
     @Test
-    void aDamagedLibraryIsAnError(@TempDir Path dir) throws Exception {
+    void aDamagedLibraryIsAnError() throws Exception {
         Path file = dir.resolve(RESOURCE.substring(1));
         Files.createDirectories(file.getParent());
         Files.write(file, new byte[10_000]);
@@ -111,7 +135,7 @@ class NativeTest {
     }
 
     @Test
-    void theApplicationCanLoadTheLibraryItself(@TempDir Path dir) throws Throwable {
+    void theApplicationCanLoadTheLibraryItself() throws Throwable {
         try (Library library = new Library()) {
             library.type.getMethod("assumeLoaded").invoke(null);
             assertTrue(library.isLoaded());

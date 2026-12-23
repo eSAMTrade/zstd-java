@@ -9,12 +9,15 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.io.PrintStream;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -25,6 +28,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static com.esamtrade.zstd.SeekableFiles.json;
 import static com.esamtrade.zstd.SeekableFiles.join;
@@ -912,7 +919,7 @@ class ZstdRegressionTest {
      */
     @Test
     void otherThreadsRunDuringALongCompression() throws Exception {
-        byte[] data = json(1_500_000);
+        byte[] data = json(300_000);
         Zstd.compress(DATA); // loads the classes, so that native code is all that takes long
         assertOthersRun(() -> Zstd.compress(data, 19));
         assertOthersRun(() -> new ZstdDictCompress(data, 19).close());
@@ -953,30 +960,55 @@ class ZstdRegressionTest {
         }
     }
 
-    private static void assertOthersRun(Runnable work) throws InterruptedException {
+    /**
+     * Another thread can stop the one that makes the call, as a GC has to, in the middle of the call: after its first quarter
+     * and before its last one. If the JVM cannot stop it, that waits for the end of the call, however long the call takes.
+     */
+    private static void assertOthersRun(Runnable work) throws Exception {
         StringBuilder results = new StringBuilder();
-        // On a busy machine a thread can also wait for other reasons, but not every time.
-        for (int attempt = 0; attempt < 5; attempt++) {
-            Thread thread = new Thread(work);
-            long start = System.nanoTime();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        int stopped = 0;
+        for (int calls = 1; calls <= 3 || System.nanoTime() < deadline; calls++) {
+            long[] times = new long[2];
+            CountDownLatch started = new CountDownLatch(1);
+            FutureTask<Void> call = new FutureTask<>(() -> {
+                times[0] = System.nanoTime();
+                started.countDown();
+                work.run();
+                times[1] = System.nanoTime();
+            }, null);
+            Thread thread = new Thread(call);
             thread.start();
-            long longest = 0;
-            int stops = 0;
-            for (long before = start; thread.isAlive(); stops++) {
-                Thread.getAllStackTraces(); // needs all the threads to stop
-                long now = System.nanoTime();
-                longest = Math.max(longest, now - before);
-                before = now;
-                Thread.sleep(1);
+            started.await();
+            List<long[]> stops = new ArrayList<>();
+            while (!call.isDone()) {
+                long before = System.nanoTime();
+                thread.getStackTrace();
+                stops.add(new long[] {before, System.nanoTime()});
+                LockSupport.parkNanos(100_000);
             }
-            thread.join();
-            long total = System.nanoTime() - start;
-            if (stops > 5 && longest < total / 5 * 4) { // a call that stops the others has almost all of the time
+            call.get();
+            long quarter = (times[1] - times[0]) / 4;
+            int inTheMiddle = 0;
+            long longest = 0;
+            for (long[] stop : stops) {
+                inTheMiddle += stop[0] - times[0] > quarter && times[1] - stop[1] > quarter ? 1 : 0;
+                longest = Math.max(longest, stop[1] - stop[0]);
+            }
+            stopped += inTheMiddle > 0 ? 1 : 0;
+            // On a busy machine the threads also wait for each other, so it does not have to be every call.
+            if (stopped >= 3 && stopped * 3 >= calls) {
                 return;
             }
-            results.append(stops).append(" stops, the longest ").append(longest).append(" of ").append(total).append(" ns; ");
+            if (calls <= 10) {
+                results.append(String.format("%n  call of %d us: %d stops, %d in the middle, the longest %d us",
+                    4 * quarter / 1000, stops.size(), inTheMiddle, longest / 1000));
+            }
         }
-        fail(results.toString());
+        // Gradle shows neither the message of a failed test nor what it prints, but it does show what the process itself writes.
+        String message = "The others could stop only " + stopped + " calls:" + results;
+        new PrintStream(new FileOutputStream(FileDescriptor.out), true).println(message);
+        fail(message);
     }
 
     private static void assertStageWrong(Runnable action) {
