@@ -16,6 +16,8 @@ val projectSummary = "Java bindings for Zstd native library that provides fast a
     "compression lossless algorithm for Java and all JVM languages."
 val projectUrl = "https://github.com/eSAMTrade/zstd-java"
 val ffmRelease = 22
+// BucketBase, which only tests use, needs it.
+val bucketbaseRelease = 25
 val hasFfm = JavaVersion.current().majorVersion.toInt() >= ffmRelease
 
 // ---------------------------------------------------------------- sources
@@ -41,6 +43,12 @@ val ffmTest: SourceSet = sourceSets.create("ffmTest") {
     resources.setSrcDirs(emptyList<File>())
 }
 
+// Tests with BucketBase, on JDK 25+. They run with the JUnit tests of the packaged jar, FFM and JNI.
+val bucketbaseTest: SourceSet = sourceSets.create("bucketbaseTest") {
+    java.setSrcDirs(listOf(rootProject.file("src/test/java25")))
+    resources.setSrcDirs(emptyList<File>())
+}
+
 dependencies {
     compileOnly(libs.jetbrains.annotations)
     testImplementation(libs.scala.library)
@@ -48,6 +56,10 @@ dependencies {
     testImplementation(libs.scalacheck)
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
+    // Not in the test source set: that is for Java 8, and nothing of this may reach the published jars or POM.
+    "bucketbaseTestImplementation"(libs.bucketbase)
+    "bucketbaseTestImplementation"(libs.junit.jupiter)
+    "bucketbaseTestImplementation"(files(tasks.compileJava, tasks.compileTestJava))
 }
 
 // ---------------------------------------------------------------- Java
@@ -78,6 +90,11 @@ tasks.named<JavaCompile>("compileFfmTestJava") {
     classpath = files(compileFfm, tasks.compileJava, sourceSets.test.get().output.classesDirs) +
         sourceSets.test.get().compileClasspath
     onlyIf("JDK $ffmRelease+") { hasFfm }
+}
+
+tasks.named<JavaCompile>("compileBucketbaseTestJava") {
+    options.release = bucketbaseRelease
+    onlyIf("JDK $bucketbaseRelease+") { JavaVersion.current().majorVersion.toInt() >= bucketbaseRelease }
 }
 
 val compileModuleInfo = tasks.register<JavaCompile>("compileModuleInfo") {
@@ -337,6 +354,15 @@ val packagedTestJni = registerSuite(
 packagedTestJni { mustRunAfter(packagedTest) }
 packagedTest { mustRunAfter(scalaTest) }
 
+/** Adds the tests with BucketBase, which is only on the class path of these runs. */
+fun Test.withBucketbase() {
+    if (testRelease >= bucketbaseRelease) {
+        testClassesDirs += bucketbaseTest.output.classesDirs
+        classpath += bucketbaseTest.output.classesDirs + configurations["bucketbaseTestRuntimeClasspath"]
+            .incoming.artifactView { componentFilter { it is ModuleComponentIdentifier } }.files
+    }
+}
+
 /** Makes a task run the JUnit tests against the given main classes, on -PtestJavaHome if set. */
 fun Test.junitSuite(mainClasses: Any) {
     group = "verification"
@@ -360,10 +386,12 @@ val packagedJUnit = tasks.register<Test>("packagedJUnit") {
         testClassesDirs += ffmTest.output.classesDirs
         classpath += ffmTest.output.classesDirs
     }
+    withBucketbase()
 }
 val packagedJUnitJni = tasks.register<Test>("packagedJUnitJni") {
     description = "JUnit tests of the packaged jar with Multi-Release off (JNI)"
     junitSuite(tasks.jar)
+    withBucketbase()
     jvmArgs("-Djdk.util.jar.enableMultiRelease=false")
 }
 packagedTest { dependsOn(packagedJUnit) }

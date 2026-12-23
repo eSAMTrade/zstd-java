@@ -6,7 +6,11 @@ The project publishes:
 com.esamtrade:zstd:<version>
 ```
 
-**Status: nothing has been released yet, and the workflows have not run on GitHub yet.**
+Releases:
+
+| Version | Released | Contents |
+|---|---|---|
+| `1.6.0.3` | 2026-12-23 | First release, with zstd 1.6.0 |
 
 Maven Central releases are immutable: a published version can be neither replaced nor removed.
 
@@ -75,7 +79,10 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 3. The `release` workflow builds every native library, runs the tests, and waits for the
    approval of the `maven-central` environment.
 4. After approval it signs, uploads, releases and waits until the deployment is `PUBLISHED`.
-5. Update the `version` file to the next version.
+5. Update the `version` file to the next version, and the list of releases above.
+
+A job that fails because a download was refused (429) or timed out can be started again on the same
+tag, once the whole run has ended: `gh run rerun <run-id> --failed`.
 
 Confirm at `https://central.sonatype.com/artifact/com.esamtrade/zstd`. Search and
 `repo1.maven.org` can lag behind.

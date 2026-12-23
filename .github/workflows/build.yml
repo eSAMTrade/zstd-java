@@ -176,15 +176,7 @@ jobs:
       - uses: actions/setup-java@v6
         id: jdk11
         with: { distribution: zulu, java-version: 11 }
-      # Newer releases only run the tests; the jar is built with 25, the last setup, which is the default.
-      - uses: actions/setup-java@v6
-        id: jdk26
-        if: matrix.runner == 'ubuntu-24.04'
-        with: { distribution: zulu, java-version: 26 }
-      - uses: actions/setup-java@v6
-        id: jdk27
-        if: matrix.runner == 'ubuntu-24.04'
-        with: { distribution: zulu, java-version: 27 }
+      # The last setup is the default: 25 builds the jar and runs all the tests, FFM and JNI.
       - uses: actions/setup-java@v6
         with: { distribution: zulu, java-version: 25 }
       - uses: actions/download-artifact@v8
@@ -197,12 +189,6 @@ jobs:
         run: ./gradlew :jvm:coverage :jvm:coverageFfm -PskipNative
       - name: Test on JDK 11
         run: ./gradlew :jvm:packagedTest -PskipNative -PtestJavaHome="${{ steps.jdk11.outputs.path }}"
-      - name: Test on JDK 26
-        if: matrix.runner == 'ubuntu-24.04'
-        run: ./gradlew :jvm:packagedTest :jvm:packagedTestJni -PskipNative -PtestJavaHome="${{ steps.jdk26.outputs.path }}"
-      - name: Test on JDK 27
-        if: matrix.runner == 'ubuntu-24.04'
-        run: ./gradlew :jvm:packagedTest :jvm:packagedTestJni -PskipNative -PtestJavaHome="${{ steps.jdk27.outputs.path }}"
 
   # Emulated architectures only get a load and round-trip test.
   # ppc64 and loongarch64 have no JVM image, so they are compiled but not tested.

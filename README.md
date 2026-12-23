@@ -3,6 +3,9 @@
 Java bindings for [Zstandard](https://github.com/facebook/zstd), for the JVM and Android.
 It includes Meta's seekable format: compressed files that can be read from any position.
 
+It started from [zstd-jni](https://github.com/luben/zstd-jni) 1.6.0-3 and fixes 30 bugs found in
+it, among them JVM crashes, wrong data and memory leaks: see [the list](#fixed-bugs).
+
 - Maven coordinates: `com.esamtrade:zstd`
 - Java package and module: `com.esamtrade.zstd`
 - Java 8+ (JNI), with an FFM implementation used automatically on Java 22+
@@ -128,7 +131,6 @@ Settings ignored, and valid calls refused:
   `SeekableByteChannel`. The output has `flush()`, `sync()` to put the data on the disk, and `repair` for a
   file left without its table by a crash.
 - A coverage check in the build: it fails if a line or a branch of the Java code, JNI or FFM, has no test.
-- A CI configuration with tests on JDK 26 and 27, besides 11, 17 and 25.
 
 ### Moving from zstd-jni
 
