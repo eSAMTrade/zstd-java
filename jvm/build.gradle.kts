@@ -27,7 +27,8 @@ sourceSets {
         resources.setSrcDirs(emptyList<File>())
     }
     test {
-        java.setSrcDirs(emptyList<File>())
+        // New tests are Java, run by JUnit; the Scala ones are run by ScalaTest.
+        java.setSrcDirs(listOf(rootProject.file("src/test/java")))
         scala.setSrcDirs(listOf(rootProject.file("src/test/scala")))
         // The tests open their data files by path, relative to the root project.
         resources.setSrcDirs(emptyList<File>())
@@ -39,6 +40,8 @@ dependencies {
     testImplementation(libs.scala.library)
     testImplementation(libs.scalatest)
     testImplementation(libs.scalacheck)
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
 }
 
 // ---------------------------------------------------------------- Java
@@ -46,6 +49,10 @@ dependencies {
 tasks.compileJava {
     options.release = 8
     options.compilerArgs.add("-Xlint:unchecked")
+}
+
+tasks.compileTestJava {
+    options.release = 8
 }
 
 // Multi-Release: on JDK 22+ these classes win over their same-named copies at the jar root.
@@ -312,14 +319,41 @@ val packagedTestJni = registerSuite(
 packagedTestJni { mustRunAfter(packagedTest) }
 packagedTest { mustRunAfter(scalaTest) }
 
-// ScalaTest is not a JUnit engine, so the built-in test task only delegates.
-tasks.test {
-    enabled = false
-    dependsOn(scalaTest)
+/** Makes a task run the JUnit tests against the given main classes, on -PtestJavaHome if set. */
+fun Test.junitSuite(mainClasses: Any) {
+    group = "verification"
+    useJUnitPlatform()
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = files(mainClasses, testClassesDirs, configurations.testRuntimeClasspath)
+    val testJavaHome = providers.gradleProperty("testJavaHome").orNull
+    if (testJavaHome != null) executable = "$testJavaHome/bin/java"
+    val release = testJavaHome?.let { home ->
+        val line = file("$home/release").readLines().first { it.startsWith("JAVA_VERSION=") }
+        line.substringAfter('"').removePrefix("1.").substringBefore('.').substringBefore('"').toInt()
+    } ?: JavaVersion.current().majorVersion.toInt()
+    if (release >= ffmRelease) jvmArgs("--enable-native-access=ALL-UNNAMED")
+    testLogging { events("failed") }
 }
 
+// The built-in test task runs the JUnit tests from the class directories, after the ScalaTest ones.
+tasks.test {
+    junitSuite(sourceSets.main.get().output)
+    dependsOn(scalaTest)
+}
+val packagedJUnit = tasks.register<Test>("packagedJUnit") {
+    description = "JUnit tests of the packaged jar (FFM on JDK 22+)"
+    junitSuite(tasks.jar)
+}
+val packagedJUnitJni = tasks.register<Test>("packagedJUnitJni") {
+    description = "JUnit tests of the packaged jar with Multi-Release off (JNI)"
+    junitSuite(tasks.jar)
+    jvmArgs("-Djdk.util.jar.enableMultiRelease=false")
+}
+packagedTest { dependsOn(packagedJUnit) }
+packagedTestJni { dependsOn(packagedJUnitJni) }
+
 tasks.check {
-    dependsOn(packagedTest, packagedTestJni)
+    dependsOn(tasks.test, packagedTest, packagedTestJni)
 }
 
 jacoco {
@@ -329,14 +363,14 @@ jacoco {
 
 tasks.register<JacocoReport>("coverage") {
     group = "verification"
-    executionData(scalaTest.get())
+    executionData(scalaTest.get(), tasks.test.get())
     classDirectories.from(tasks.compileJava)
     sourceDirectories.from(sourceSets.main.get().java.srcDirs)
     reports {
         xml.required = true
         html.required = true
     }
-    dependsOn(scalaTest)
+    dependsOn(tasks.test)
 }
 
 // ---------------------------------------------------------------- publishing (see PUBLISHING.md)
