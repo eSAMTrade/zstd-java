@@ -1,0 +1,277 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: false
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Empty outside a release, in which case the version file applies.
+  ORG_GRADLE_PROJECT_releaseVersion: ${{ inputs.release_version }}
+
+# Every native-* artifact holds <os>/<arch>/<library>, to be merged into jvm/build/native.
+# AIX (ppc64) has no runner and no cross compiler here, so it is not built.
+jobs:
+  native-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:20.04
+            arches: amd64 i386 aarch64 arm ppc64 ppc64le s390x riscv64
+            name: main
+          # 20.04 has no loongarch64 toolchain
+          - image: ubuntu:24.04
+            arches: loongarch64
+            name: loongarch64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - name: Cross compile
+        run: >
+          docker run --rm -v "$PWD:/work" -w /work -e ORG_GRADLE_PROJECT_releaseVersion
+          ${{ matrix.image }} ci/native-linux.sh ${{ matrix.arches }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-linux-${{ matrix.name }}
+          path: jvm/build/native
+          if-no-files-found: error
+
+  native-freebsd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: ci/native-freebsd.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-freebsd
+          path: jvm/build/native
+          if-no-files-found: error
+
+  # Full test suite, with FFM and JNI, on the platforms that have a runner.
+  native-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        id: jdk11
+        with: { distribution: zulu, java-version: 11 }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - run: ./gradlew :jvm:check
+      - name: Test on JDK 11
+        run: ./gradlew :jvm:packagedTest -PtestJavaHome="${{ steps.jdk11.outputs.path }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.runner }}
+          path: jvm/build/native
+          if-no-files-found: error
+
+  native-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-latest
+            msystem: MINGW64
+            toolchain: mingw-w64-x86_64-toolchain
+            cc: gcc
+            old_jdk: 11
+            old_jdk_arch: x64
+            jdk_arch: x64
+            tasks: ':jvm:check'
+          # JEP 479 removed the 32-bit port: build with a 64-bit JDK, test on JDK 11 x86
+          - arch: x86
+            runner: windows-latest
+            msystem: MINGW32
+            toolchain: mingw-w64-i686-toolchain
+            cc: gcc
+            old_jdk: 11
+            old_jdk_arch: x86
+            jdk_arch: x64
+            tasks: ':jvm:compileNative'
+          - arch: aarch64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            toolchain: mingw-w64-clang-aarch64-toolchain
+            cc: clang
+            old_jdk: 17
+            old_jdk_arch: aarch64
+            jdk_arch: aarch64
+            tasks: ':jvm:check'
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          install: ${{ matrix.toolchain }}
+          path-type: inherit
+          update: true
+      - uses: actions/setup-java@v6
+        id: oldjdk
+        with:
+          distribution: zulu
+          java-version: ${{ matrix.old_jdk }}
+          architecture: ${{ matrix.old_jdk_arch }}
+      # The last one becomes JAVA_HOME, which runs Gradle.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: 25
+          architecture: ${{ matrix.jdk_arch }}
+      - run: ./gradlew ${{ matrix.tasks }} -PtargetArch=${{ matrix.arch }}
+      - name: Test on JDK ${{ matrix.old_jdk }}
+        run: ./gradlew :jvm:packagedTest -PtargetArch=${{ matrix.arch }} -PtestJavaHome='${{ steps.oldjdk.outputs.path }}'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-win-${{ matrix.arch }}
+          path: jvm/build/native
+          if-no-files-found: error
+
+  # Full test suite on the Linux libraries that run on a native runner.
+  test-linux:
+    needs: native-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        id: jdk11
+        with: { distribution: zulu, java-version: 11 }
+      # Newer releases only run the tests; the jar is built with 25, the last setup, which is the default.
+      - uses: actions/setup-java@v6
+        id: jdk26
+        if: matrix.runner == 'ubuntu-24.04'
+        with: { distribution: zulu, java-version: 26 }
+      - uses: actions/setup-java@v6
+        id: jdk27
+        if: matrix.runner == 'ubuntu-24.04'
+        with: { distribution: zulu, java-version: 27 }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-linux-main
+          path: jvm/build/native
+      - run: ./gradlew :jvm:check -PskipNative
+      - name: Test on JDK 11
+        run: ./gradlew :jvm:packagedTest -PskipNative -PtestJavaHome="${{ steps.jdk11.outputs.path }}"
+      - name: Test on JDK 26
+        if: matrix.runner == 'ubuntu-24.04'
+        run: ./gradlew :jvm:packagedTest :jvm:packagedTestJni -PskipNative -PtestJavaHome="${{ steps.jdk26.outputs.path }}"
+      - name: Test on JDK 27
+        if: matrix.runner == 'ubuntu-24.04'
+        run: ./gradlew :jvm:packagedTest :jvm:packagedTestJni -PskipNative -PtestJavaHome="${{ steps.jdk27.outputs.path }}"
+
+  # Emulated architectures only get a load and round-trip test.
+  # ppc64 and loongarch64 have no JVM image, so they are compiled but not tested.
+  smoke-linux:
+    needs: native-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/386, image: 'i386/debian:trixie' }
+          - { platform: linux/arm/v7, image: 'eclipse-temurin:17-jdk-jammy' }
+          - { platform: linux/ppc64le, image: 'eclipse-temurin:25-jdk' }
+          - { platform: linux/s390x, image: 'eclipse-temurin:25-jdk' }
+          - { platform: linux/riscv64, image: 'eclipse-temurin:25-jdk-noble' }
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-linux-main
+          path: jvm/build/native
+      - run: ./gradlew :jvm:jar -PskipNative
+      - uses: docker/setup-qemu-action@v4
+      - run: ci/smoke.sh jvm/build/libs/zstd-*[0-9].jar ${{ matrix.platform }} ${{ matrix.image }}
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platforms;android-37.0 build-tools;36.0.0 ndk;29.0.14206865 cmake;3.22.1
+      - run: ./gradlew :android:assembleRelease
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Instrumented test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          script: ./gradlew :android:connectedDebugAndroidTest
+
+  # All platforms in one jar, tested on amd64, plus everything a release publishes.
+  package:
+    needs: [native-linux, native-freebsd, native-macos, native-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        with: { distribution: zulu, java-version: 25 }
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platforms;android-37.0 build-tools;36.0.0 ndk;29.0.14206865 cmake;3.22.1
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: jvm/build/native
+          merge-multiple: true
+      - run: ./gradlew build :android:assembleRelease :jvm:publishToMavenLocal -PskipNative -PrequireAllNatives
+      - uses: actions/upload-artifact@v7
+        with:
+          name: natives
+          path: jvm/build/native
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maven-artifacts
+          path: ~/.m2/repository/com/esamtrade/zstd
+          if-no-files-found: error

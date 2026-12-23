@@ -1,0 +1,4 @@
+LOCAL_ZSTD {
+        global: Java_com_esamtrade_zstd*; zstd_java_*;
+        local: *;
+};
