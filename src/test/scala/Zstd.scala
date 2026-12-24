@@ -9,7 +9,7 @@ import java.nio.channels.FileChannel
 import java.nio.channels.FileChannel.MapMode
 import java.nio.charset.Charset
 import java.nio.file.StandardOpenOption
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.annotation.unused
 import scala.collection.mutable.WrappedArray
 import scala.io._
@@ -225,7 +225,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       forAll { input: Array[Byte] =>
         val size  = input.length
         val os    = new ByteArrayOutputStream(Zstd.compressBound(size.toLong).toInt)
-        val zos   = new ZstdOutputStream(os).setLevel(level).setCloseFrameOnFlush(false)
+        val zos   = new ZstdOutputStream(os, level)
         val block = 128 * 1024
         var ptr   = 0
         while (ptr < size) {
@@ -262,9 +262,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       forAll { input: Array[Byte] =>
         val size  = input.length
         val os    = new ByteArrayOutputStream(Zstd.compressBound(size.toLong).toInt)
-        val zos   = new ZstdOutputStream(os)
-        zos.setLevel(level)
-        zos.setWorkers(4)
+        val zos   = new ZstdOutputStream(os, ZstdCompressOptions.builder().level(level).workers(4).build())
         val block = 128 * 1024
         var ptr   = 0
         while (ptr < size) {
@@ -390,7 +388,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
         val compressed = os.toByteArray
         // now decompress
         val is    = new ByteArrayInputStream(compressed)
-        val zis   = new ZstdInputStream(is).setContinuous(true);
+        val zis   = new ZstdInputStream(is, ZstdDecompressOptions.builder().build(), true);
         val output= Array.fill[Byte](size)(0)
         ptr       = 0
 
@@ -438,7 +436,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
         }
         val arbitraryTruncationAmount = 7
         val is = new IncrementalInputStream(compressed, arbitraryTruncationAmount)
-        val zis = new ZstdInputStream(is).setContinuous(true);
+        val zis = new ZstdInputStream(is, ZstdDecompressOptions.builder().build(), true);
         val output = Array.fill[Byte](size)(0)
         // Read the incomplete data.
         val amountRead = Math.max(0, zis.read(output))
@@ -1052,39 +1050,6 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
     }
   }
 
-  "ZstdOutputStream" should s"do not cause a segmentation fault in setDict(ZstdDictCompress)" in {
-    val os  = new ByteArrayOutputStream(100)
-    val zos = new ZstdOutputStream(os)
-    assertThrows[ZstdIOException] {
-      zos.setDict(null.asInstanceOf[ZstdDictCompress])
-    }
-  }
-
-  "Zstd" should s"do not cause a segmentation fault in loadFastDictDecompress()" in {
-    val zin = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(Array[Byte]()))
-    assertThrows[ZstdIOException] {
-      zin.setDict(null.asInstanceOf[ZstdDictDecompress])
-    }
-    // Avoid:
-    // 0 0x0000000103a067c8 AccessInternal::PostRuntimeDispatch<G1BarrierSet::AccessBarrier<548964ull, G1BarrierSet>, (AccessInternal::BarrierType)2, 548964ull>::oop_access_barrier(void*) + 8 in libjvm.dylib
-    // 1 0x0000000103daa0f8 jni_GetObjectClass + 184 in libjvm.dylib
-    assert(Zstd.loadFastDictDecompress(0, null.asInstanceOf[ZstdDictDecompress]) == -32)
-  }
-
-  "Zstd" should s"do not cause a segmentation fault in loadDictDecompress()" in {
-    // Avoid:
-    // 0 0x000000010185e7c8 AccessInternal::PostRuntimeDispatch<G1BarrierSet::AccessBarrier<548964ull, G1BarrierSet>, (AccessInternal::BarrierType)2, 548964ull>::oop_access_barrier(void*) + 8 in libjvm.dylib
-    // 1 0x0000000101c17ca8 jni_GetPrimitiveArrayCritical + 340 in libjvm.dylib
-    assert(Zstd.loadDictDecompress(0, null , 0) == -32)
-  }
-
-  "Zstd" should s"do not cause a segmentation fault in loadDictCompress()" in {
-    // Avoid:
-    // 0 0x000000010152a7c8 AccessInternal::PostRuntimeDispatch<G1BarrierSet::AccessBarrier<548964ull, G1BarrierSet>, (AccessInternal::BarrierType)2, 548964ull>::oop_access_barrier(void*) + 8 in libjvm.dylib
-    // 1 0x00000001018e3ca8 jni_GetPrimitiveArrayCritical + 340 in libjvm.dylib
-    assert(Zstd.loadDictCompress(0, null , 0) == -32)
-  }
-
   "Zstd" should s"do not cause a segmentation fault in decompressedDirectByteBufferSize()" in {
     assert(Zstd.decompressedDirectByteBufferSize(null, 0, 0) == -1)
   }
@@ -1124,7 +1089,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       }
 
       val os  = new ByteArrayOutputStream(Zstd.compressBound(file.length).toInt)
-      val zos = new ZstdOutputStream(os, level)
+      val zos = new ZstdOutputStream(os, ZstdCompressOptions.builder().level(level).checksum(false).build())
       zos.write(buff(0).toInt)
       zos.write(buff, 1, length - 1)
       zos.close()
@@ -1144,7 +1109,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       val channel = FileChannel.open(file.toPath, StandardOpenOption.READ)
       val target = ByteBuffer.allocateDirect(Zstd.compressBound(length).toInt)
 
-      val zos = new ZstdDirectBufferCompressingStream(target, level)
+      val zos = new ZstdDirectBufferCompressingStream(target, ZstdCompressOptions.builder().level(level).checksum(false).build())
       zos.compress(channel.map(MapMode.READ_ONLY, 0, length));
       zos.close()
       channel.close()
@@ -1167,7 +1132,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       val channel = FileChannel.open(file.toPath, StandardOpenOption.READ)
       val target = ByteBuffer.allocateDirect(Zstd.compressBound(length).toInt)
 
-      val zos = new ZstdDirectBufferCompressingStream(ByteBuffer.allocateDirect(1), level) {
+      val zos = new ZstdDirectBufferCompressingStream(ByteBuffer.allocateDirect(1), ZstdCompressOptions.builder().level(level).checksum(false).build()) {
         override protected def flushBuffer(toFlush: ByteBuffer): ByteBuffer = {
           toFlush.flip()
           target.put(toFlush)
@@ -1375,25 +1340,21 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
     zis.close()
   }
 
-  it should "fail on such a truncated frame once continuous mode ends" in {
+  it should "end without an error on such a truncated frame in continuous mode" in {
     val first = Zstd.compress("foo".getBytes("UTF-8"))
     val input = new Array[Byte](1000)
     new scala.util.Random(42).nextBytes(input)
     val second = Zstd.compress(input)
     val truncated = first ++ second.take(second.length / 2)
 
-    val zis = new ZstdInputStream(new ByteArrayInputStream(truncated))
-    zis.setContinuous(true)
+    val zis = new ZstdInputStream(new ByteArrayInputStream(truncated), ZstdDecompressOptions.builder().build(), true)
     val output = new Array[Byte](3 + input.length)
     var totalRead = 0
     var bytesRead = 0
     while (zis.available() > 0 && { bytesRead = zis.read(output, totalRead, output.length - totalRead); bytesRead > 0 }) {
       totalRead += bytesRead
     }
-    zis.setContinuous(false)
-    assertThrows[ZstdIOException] {
-      zis.read()
-    }
+    assert(zis.read() == -1)
     zis.close()
   }
 
@@ -1454,9 +1415,9 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       }
     }
     assertThrows[IllegalArgumentException] {
-      Zstd.getArrayBackedBuffer(directPool, 10)
+      PooledArray.take(directPool, 10)
     }
-    directPoolLatch.await();
+    assert(directPoolLatch.await(10, TimeUnit.SECONDS))
 
     val badBufferPoolLatch = new CountDownLatch(1)
     val badBufferPool = new BufferPool {
@@ -1472,9 +1433,9 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       }
     }
     assertThrows[IllegalArgumentException] {
-      Zstd.getArrayBackedBuffer(badBufferPool, 10)
+      PooledArray.take(badBufferPool, 10)
     }
-    badBufferPoolLatch.await();
+    assert(badBufferPoolLatch.await(10, TimeUnit.SECONDS))
   }
 
   class PositionLimitBufferPool extends BufferPool {
@@ -1510,7 +1471,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       forAll { input: Array[Byte] =>
         val size  = input.length
         val os    = new ByteArrayOutputStream(Zstd.compressBound(size.toLong).toInt)
-        val zos   = new ZstdOutputStream(os, bufferPool).setCloseFrameOnFlush(false)
+        val zos   = new ZstdOutputStream(os, bufferPool)
         val block = 128 * 1024
         var ptr   = 0
         while (ptr < size) {
@@ -1699,13 +1660,13 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       val dstError = intercept[ZstdException] {
         cctx.compressDirectByteBufferStream(ByteBuffer.allocate(64), ByteBuffer.allocateDirect(16), EndDirective.END)
       }
-      assert(dstError.getErrorCode() == -Zstd.errDstSizeTooSmall())
+      assert(dstError.getErrorCode() == Zstd.errDstSizeTooSmall())
       assert(dstError.getMessage().contains("Destination buffer is too small"))
 
       val srcError = intercept[ZstdException] {
         cctx.compressDirectByteBufferStream(ByteBuffer.allocateDirect(64), ByteBuffer.allocate(16), EndDirective.END)
       }
-      assert(srcError.getErrorCode() == -Zstd.errSrcSizeWrong())
+      assert(srcError.getErrorCode() == Zstd.errSrcSizeWrong())
       assert(srcError.getMessage().contains("Src size is incorrect"))
     }.get
   }
@@ -1719,13 +1680,13 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       val dstError = intercept[ZstdException] {
         dctx.decompressDirectByteBufferStream(ByteBuffer.allocate(64), ByteBuffer.allocateDirect(16))
       }
-      assert(dstError.getErrorCode() == -Zstd.errDstSizeTooSmall())
+      assert(dstError.getErrorCode() == Zstd.errDstSizeTooSmall())
       assert(dstError.getMessage().contains("Destination buffer is too small"))
 
       val srcError = intercept[ZstdException] {
         dctx.decompressDirectByteBufferStream(ByteBuffer.allocateDirect(64), ByteBuffer.allocate(16))
       }
-      assert(srcError.getErrorCode() == -Zstd.errSrcSizeWrong())
+      assert(srcError.getErrorCode() == Zstd.errSrcSizeWrong())
       assert(srcError.getMessage().contains("Src size is incorrect"))
     }.get
   }
@@ -1847,7 +1808,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
         val error = intercept[ZstdException] {
           dctx.decompressByteBufferStream(dst, src)
         }
-        assert(error.getErrorCode() == -Zstd.errPrefixUnknown())
+        assert(error.getErrorCode() == Zstd.errPrefixUnknown())
         assert(error.getMessage().contains("Unknown frame descriptor"))
       }.get
     }
@@ -1857,7 +1818,6 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
         val cctx = use(new ZstdCompressCtx())
         val dctx = use(new ZstdDecompressCtx())
         val input = Array.tabulate[Byte](10000)(i => (i % 251).toByte)
-        cctx.setChecksum(true)
         val compressed = cctx.compress(input)
         val corrupted = compressed.clone()
         // The frame ends with the 4-byte content checksum.
@@ -1874,7 +1834,7 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
             assert(calls < 100, "no progress decompressing the corrupted frame")
           }
         }
-        assert(error.getErrorCode() == -Zstd.errChecksumWrong())
+        assert(error.getErrorCode() == Zstd.errChecksumWrong())
 
         // The context is usable again once reset.
         dctx.reset()
@@ -1933,20 +1893,18 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
   "magicless frames" should "be magicless and roundtrip" in {
     Using.Manager { use =>
       val cctx = use(new ZstdCompressCtx())
-      val dctx = use(new ZstdDecompressCtx())
+      val magiclessCctx = use(new ZstdCompressCtx(ZstdCompressOptions.builder().magicless(true).build()))
+      val dctx = use(new ZstdDecompressCtx(ZstdDecompressOptions.builder().magicless(true).build()))
       forAll { input: Array[Byte] =>
         {
-          cctx.reset()
           val compressedMagic = cctx.compress(input)
-          cctx.setMagicless(true)
-          val compressedMagicless = cctx.compress(input)
+          val compressedMagicless = magiclessCctx.compress(input)
           assert(compressedMagicless.length == (compressedMagic.length - 4))
           assert(input.length == Zstd.decompressedSize(compressedMagicless, 0, compressedMagicless.length, true))
           assert(input.length == Zstd.getFrameContentSize(compressedMagicless, 0, compressedMagicless.length, true))
           // Note: Zstd.findFrameCompressedSize incompatible with magicless format
 
           dctx.reset()
-          dctx.setMagicless(true)
           val decompressed = dctx.decompress(compressedMagicless, input.length)
           assert(input.toSeq == decompressed.toSeq)
         }
@@ -1954,13 +1912,12 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
     }.get
   }
 
-  "ZstdDecompressCtx.setLongMax" should "reject frames whose window exceeds the limit" in {
+  "ZstdDecompressOptions.windowLogMax" should "reject frames whose window exceeds the limit" in {
     Using.Manager { use =>
       val input = Array.tabulate[Byte](1 << 16)(i => (i % 251).toByte)
       // Feeding the input before ending the frame leaves its size unknown,
       // so the full window is kept in the frame header
-      val cctx = use(new ZstdCompressCtx())
-      cctx.setLong(24)
+      val cctx = use(new ZstdCompressCtx(ZstdCompressOptions.builder().longDistance(24).build()))
       val src = ByteBuffer.allocateDirect(input.length)
       src.put(input)
       src.flip()
@@ -1980,26 +1937,23 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
         result
       }
 
-      val dctx = use(new ZstdDecompressCtx())
-      dctx.setLongMax(23)
+      val dctx = use(new ZstdDecompressCtx(ZstdDecompressOptions.builder().windowLogMax(23).build()))
       assertThrows[ZstdException] {
         decompress(dctx)
       }
 
-      dctx.reset()
-      dctx.setLongMax(24)
-      assert(decompress(dctx).toSeq == input.toSeq)
+      val wider = use(new ZstdDecompressCtx(ZstdDecompressOptions.builder().windowLogMax(24).build()))
+      assert(decompress(wider).toSeq == input.toSeq)
 
       assertThrows[ZstdException] {
-        dctx.setLongMax(Zstd.windowLogMax() + 1)
+        new ZstdDecompressCtx(ZstdDecompressOptions.builder().windowLogMax(Zstd.windowLogMax() + 1).build())
       }
     }.get
   }
 
   "magicless frames" should "report their content size from a direct buffer at an offset" in {
     Using.Manager { use =>
-      val cctx = use(new ZstdCompressCtx())
-      cctx.setMagicless(true)
+      val cctx = use(new ZstdCompressCtx(ZstdCompressOptions.builder().magicless(true).build()))
       forAll { input: Array[Byte] =>
         {
           val compressed = cctx.compress(input)
@@ -2030,14 +1984,8 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
       }
 
       val os  = new ByteArrayOutputStream(Zstd.compressBound(file.length).toInt)
-      val zos = new ZstdOutputStream(os)
-      zos.setWindowLog(23)
-      zos.setSearchLog(4)
-      zos.setTargetLength(32)
-      zos.setMinMatch(7)
-      zos.setStrategy(7)
-      zos.setHashLog(16)
-      zos.setChainLog(15)
+      val options = ZstdCompressOptions.builder().checksum(false).windowLog(23).searchLog(4).targetLength(32).minMatch(7).strategy(7).hashLog(16).chainLog(15)
+      val zos = new ZstdOutputStream(os, options.build())
 
       zos.write(buff(0).toInt)
       zos.write(buff, 1, length - 1)

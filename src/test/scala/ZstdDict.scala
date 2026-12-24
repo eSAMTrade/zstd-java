@@ -245,8 +245,7 @@ class ZstdDictSpec extends AnyFlatSpec {
     it should s"round-trip streaming compression/decompression with byte[] dict with legacy $legacy " in {
       val size  = input.length
       val os    = new ByteArrayOutputStream(Zstd.compressBound(size.toLong).toInt)
-      val zos   = new ZstdOutputStream(os, 1)
-      zos.setDict(dict)
+      val zos   = new ZstdOutputStream(os, ZstdCompressOptions.builder().level(1).dict(dict).build())
       val block = 128 * 1024
       var ptr   = 0
       while (ptr < size) {
@@ -259,8 +258,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       val compressed = os.toByteArray
       // now decompress
       val is    = new ByteArrayInputStream(compressed)
-      val zis   = new ZstdInputStream(is)
-      zis.setDict(dict)
+      val zis   = new ZstdInputStream(is, ZstdDecompressOptions.builder().dict(dict).build())
       val output= Array.fill[Byte](size)(0)
       ptr       = 0
 
@@ -278,8 +276,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       val size  = input.length
       val cdict = new ZstdDictCompress(dict, 0, dict.size, 1)
       val os    = new ByteArrayOutputStream(Zstd.compressBound(size.toLong).toInt)
-      val zos   = new ZstdOutputStream(os, 1)
-      zos.setDict(cdict)
+      val zos   = new ZstdOutputStream(os, ZstdCompressOptions.builder().level(1).dict(cdict).build())
       val block = 128 * 1024
       var ptr   = 0
       while (ptr < size) {
@@ -293,8 +290,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       // now decompress
       val ddict = new ZstdDictDecompress(dict)
       val is    = new ByteArrayInputStream(compressed)
-      val zis   = new ZstdInputStream(is)
-      zis.setDict(ddict)
+      val zis   = new ZstdInputStream(is, ZstdDecompressOptions.builder().dicts(ddict).build())
       val output= Array.fill[Byte](size)(0)
       ptr       = 0
 
@@ -332,7 +328,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       assert(Zstd.getDictIdFromFrame(compressedWithDict2) == Zstd.getDictIdFromDict(dict2))
     }
 
-    it should s"round-trip streaming compression/decompression with multiple fast dicts with legacy $legacy and disabled multiple dict references" in {
+    it should s"round-trip streaming compression/decompression with multiple fast dicts with legacy $legacy and only the second dictionary" in {
       // given: compress using first one dictionary, then another
       val cdict = new ZstdDictCompress(dict, 0, dict.length, 1)
       val cdict2 = new ZstdDictCompress(dict2, 0, dict2.length, 1)
@@ -340,18 +336,17 @@ class ZstdDictSpec extends AnyFlatSpec {
       val compressedWithDict1 = compressWithDict(cdict)
       val compressedWithDict2 = compressWithDict(cdict2)
 
-      // when: decompress with the both dictionaries configured and multiple dict references disabled
-      //       -> should be used only the second one
+      // when: decompress with only the second dictionary
       val ddict = new ZstdDictDecompress(dict)
       val ddict2 = new ZstdDictDecompress(dict2)
 
-      val dicts = ddict :: ddict2 :: Nil
-      val uncompressed2 = uncompressWithMultipleDicts(compressedWithDict2, dicts, multipleDdicts = false)
+      val dicts = ddict2 :: Nil
+      val uncompressed2 = uncompressWithMultipleDicts(compressedWithDict2, dicts)
 
       // then: decompression of compressed with the first dict should fail with dictionary mismatch,
       //       the second one should be decompressed successfully
       val caughtException = intercept[ZstdIOException] {
-        uncompressWithMultipleDicts(compressedWithDict1, dicts, multipleDdicts = false)
+        uncompressWithMultipleDicts(compressedWithDict1, dicts)
       }
       assert(caughtException.getMessage == "Dictionary mismatch")
 
@@ -361,8 +356,7 @@ class ZstdDictSpec extends AnyFlatSpec {
 
     def compressWithDict(cdict: ZstdDictCompress): Array[Byte] = {
       val os = new ByteArrayOutputStream(Zstd.compressBound(input.length.toLong).toInt)
-      Using(new ZstdOutputStream(os, 1)) { zos =>
-        zos.setDict(cdict)
+      Using(new ZstdOutputStream(os, ZstdCompressOptions.builder().level(1).dict(cdict).build())) { zos =>
         zos.write(input)
       }
       os.toByteArray
@@ -370,16 +364,12 @@ class ZstdDictSpec extends AnyFlatSpec {
 
     def uncompressWithMultipleDicts(
       compressed: Array[Byte],
-      dicts: List[ZstdDictDecompress],
-      multipleDdicts: Boolean = true
+      dicts: List[ZstdDictDecompress]
     ): Array[Byte] = {
       Using.resources(
-        new ZstdInputStream(new ByteArrayInputStream(compressed))
-          .setRefMultipleDDicts(multipleDdicts),
+        new ZstdInputStream(new ByteArrayInputStream(compressed), ZstdDecompressOptions.builder().dicts(dicts: _*).build()),
         new ByteArrayOutputStream()
       ) { (zis, os) =>
-        dicts.foreach(zis.setDict)
-
         zis.transferTo(os)
         os.toByteArray
       }
@@ -393,8 +383,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       ib.put(input)
       ib.flip
 
-      val osw = new ZstdDirectBufferCompressingStream(os, 1)
-      osw.setDict(dict)
+      val osw = new ZstdDirectBufferCompressingStream(os, ZstdCompressOptions.builder().level(1).dict(dict).build())
       osw.compress(ib)
       osw.flush
       osw.close
@@ -403,8 +392,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       assert(Zstd.getDictIdFromFrameBuffer(os) == Zstd.getDictIdFromDict(dict))
 
       // now decompress
-      val zis   = new ZstdDirectBufferDecompressingStream(os)
-      zis.setDict(dict)
+      val zis   = new ZstdDirectBufferDecompressingStream(os, ZstdDecompressOptions.builder().dict(dict).build())
       val output= Array.fill[Byte](size)(0)
       val block = ByteBuffer.allocateDirect(128 * 1024)
       var offset = 0
@@ -429,8 +417,7 @@ class ZstdDictSpec extends AnyFlatSpec {
       ib.put(input)
       ib.flip
 
-      val osw = new ZstdDirectBufferCompressingStream(os, 1)
-      osw.setDict(cdict)
+      val osw = new ZstdDirectBufferCompressingStream(os, ZstdCompressOptions.builder().level(1).dict(cdict).build())
       osw.compress(ib)
       osw.close
       os.flip
@@ -438,9 +425,8 @@ class ZstdDictSpec extends AnyFlatSpec {
       assert(Zstd.getDictIdFromFrameBuffer(os) == Zstd.getDictIdFromDict(dict))
 
       // now decompress
-      val zis   = new ZstdDirectBufferDecompressingStream(os)
       val ddict = new ZstdDictDecompress(dict)
-      zis.setDict(ddict)
+      val zis   = new ZstdDirectBufferDecompressingStream(os, ZstdDecompressOptions.builder().dicts(ddict).build())
       val output= Array.fill[Byte](size)(0)
       val block = ByteBuffer.allocateDirect(128 * 1024)
       var offset = 0
@@ -470,8 +456,8 @@ class ZstdDictSpec extends AnyFlatSpec {
         else new ZstdDictCompress(dict, 3, tpe)
       try Zstd.compress(input, cdict) finally cdict.close()
     } else {
-      Using.resource(new ZstdCompressCtx()) { ctx =>
-        ctx.setLevel(3).loadDict(dict, tpe).compress(input)
+      Using.resource(new ZstdCompressCtx(ZstdCompressOptions.builder().level(3).dict(dict, tpe).build())) { ctx =>
+        ctx.compress(input)
       }
     }
   }
@@ -484,8 +470,8 @@ class ZstdDictSpec extends AnyFlatSpec {
         else new ZstdDictDecompress(dict, tpe)
       try Zstd.decompress(compressed, ddict, input.length) finally ddict.close()
     } else {
-      Using.resource(new ZstdDecompressCtx()) { ctx =>
-        ctx.loadDict(dict, tpe).decompress(compressed, input.length)
+      Using.resource(new ZstdDecompressCtx(ZstdDecompressOptions.builder().dict(dict, tpe).build())) { ctx =>
+        ctx.decompress(compressed, input.length)
       }
     }
   }
@@ -495,8 +481,10 @@ class ZstdDictSpec extends AnyFlatSpec {
     intercept[IllegalStateException] { new ZstdDictDecompress(magicPrefixedDict) }
     intercept[IllegalStateException] { new ZstdDictCompress(magicPrefixedDict, 3, ZstdDictContentType.AUTO) }
     intercept[IllegalStateException] { new ZstdDictDecompress(magicPrefixedDict, ZstdDictContentType.AUTO) }
-    Using.resource(new ZstdDecompressCtx()) { ctx =>
-      intercept[ZstdException] { ctx.loadDict(magicPrefixedDict, ZstdDictContentType.AUTO) }
+    intercept[ZstdException] {
+      Using.resource(new ZstdDecompressCtx(ZstdDecompressOptions.builder().dict(magicPrefixedDict, ZstdDictContentType.AUTO).build())) { ctx =>
+        ctx.decompress(Zstd.compress(input), input.length)
+      }
     }
   }
 
@@ -573,11 +561,7 @@ class ZstdDictSpec extends AnyFlatSpec {
   "ZstdDictContentType" should "not accept null" in {
     intercept[NullPointerException] { new ZstdDictCompress(plainRawDict, 3, null: ZstdDictContentType) }
     intercept[NullPointerException] { new ZstdDictDecompress(plainRawDict, null: ZstdDictContentType) }
-    Using.resource(new ZstdCompressCtx()) { ctx =>
-      intercept[NullPointerException] { ctx.loadDict(plainRawDict, null: ZstdDictContentType) }
-    }
-    Using.resource(new ZstdDecompressCtx()) { ctx =>
-      intercept[NullPointerException] { ctx.loadDict(plainRawDict, null: ZstdDictContentType) }
-    }
+    intercept[NullPointerException] { ZstdCompressOptions.builder().dict(plainRawDict, null: ZstdDictContentType) }
+    intercept[NullPointerException] { ZstdDecompressOptions.builder().dict(plainRawDict, null: ZstdDictContentType) }
   }
 }

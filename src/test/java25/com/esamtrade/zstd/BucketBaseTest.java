@@ -408,7 +408,7 @@ class BucketBaseTest {
             long recovered;
             try (SeekableInputStream cut = bucket.getObjectStream(NAME); ObjectWriter writer = bucket.openWrite(COPY)) {
                 try (ZstdSeekableOutputStream repaired = new ZstdSeekableOutputStream(writer.stream(), 3, FRAME_SIZE)) {
-                    recovered = ZstdSeekableOutputStream.repair(cut, repaired);
+                    recovered = ZstdSeekableOutputStream.repair(cut, repaired).getRecoveredSize();
                 }
                 writer.commit();
             }

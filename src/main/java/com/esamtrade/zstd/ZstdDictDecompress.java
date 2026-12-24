@@ -1,152 +1,87 @@
 package com.esamtrade.zstd;
 
-import com.esamtrade.zstd.util.Native;
-
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 import java.nio.ByteBuffer;
 
+/** A dictionary prepared for decompression, which many contexts and streams can use at the same time. It cannot be closed before them. */
 public class ZstdDictDecompress extends SharedDictBase {
 
-    static {
-        Native.load();
-    }
+    private final long id;
 
-    private long nativePtr = 0L;
-
-    private ByteBuffer sharedDict = null;
-
-    private native void init(byte @NotNull [] dict, int dict_offset, int dict_size, int dictContentType);
-
-    private native void initDirect(@NotNull ByteBuffer dict, int dict_offset, int dict_size, int byReference,
-                                   int dictContentType);
-
-    private native void free();
-
-    /**
-     * Get the byte buffer that backs this dict, if any, or null if not backed by a byte buffer.
-     */
-    public @Nullable ByteBuffer getByReferenceBuffer() {
-        return sharedDict;
-    }
-
-    /**
-     * Convenience constructor to create a new dictionary for use with fast decompress
-     *
-     * @param dict buffer containing dictionary to load/parse with exact length
-     */
     public ZstdDictDecompress(byte @NotNull [] dict) {
         this(dict, 0, dict.length);
     }
 
-    /**
-     * Convenience constructor to create a new dictionary for use with fast decompress
-     *
-     * @param dict buffer containing dictionary to load/parse with exact length
-     * @param type how to interpret the content of the dictionary
-     */
     public ZstdDictDecompress(byte @NotNull [] dict, @NotNull ZstdDictContentType type) {
         this(dict, 0, dict.length, type);
     }
 
-    /**
-     * Create a new dictionary for use with fast decompress
-     *
-     * @param dict   buffer containing dictionary
-     * @param offset the offset into the buffer to read from
-     * @param length number of bytes to use from the buffer
-     */
+    /** From a part of an array, with {@link ZstdDictContentType#AUTO} content. */
     public ZstdDictDecompress(byte @NotNull [] dict, int offset, int length) {
         this(dict, offset, length, ZstdDictContentType.AUTO);
     }
 
-    /**
-     * Create a new dictionary for use with fast decompress, interpreting its content as {@code type} says.
-     *
-     * @param dict   buffer containing dictionary
-     * @param offset the offset into the buffer to read from
-     * @param length number of bytes to use from the buffer
-     * @param type   how to interpret the content of the dictionary
-     */
     public ZstdDictDecompress(byte @NotNull [] dict, int offset, int length, @NotNull ZstdDictContentType type) {
-        java.util.Objects.requireNonNull(type, "type");
-        if (offset < 0 || length < 0 || length > dict.length - offset) {
-            throw new IllegalArgumentException("Invalid offset/length for dictionary buffer");
-        }
-        init(dict, offset, length, type.value());
-
-        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
-        // Ensures that even if ZstdDictDecompress is created and published through a race, no thread could observe
-        // nativePtr == 0.
-        storeFence();
+        super(createFromArray(dict, offset, length, type), null);
+        id = findId(dict, offset, length, type);
     }
 
-
-    /**
-     * Create a new dictionary for use with fast decompress. The provided bytebuffer is available for reuse when the method returns.
-     *
-     * @param dict   Direct ByteBuffer containing dictionary using position and limit to define range in buffer.
-     */
+    /** From a copy of what remains in a direct buffer, with {@link ZstdDictContentType#AUTO} content. */
     public ZstdDictDecompress(@NotNull ByteBuffer dict) {
         this(dict, false);
     }
 
     /**
-     * Create a new dictionary for use with fast decompress.
-     * If byReference is true, then the native code does not copy the data but keeps a reference to the byte buffer, which must then not be modified before this context has been closed.
+     * From what remains in a direct buffer, with {@link ZstdDictContentType#AUTO} content.
      *
-     * @param dict   Direct ByteBuffer containing dictionary using position and limit to define range in buffer.
-     * @param byReference tell the native part to use the byte buffer directly and not copy the data when true.
+     * @param byReference if true, zstd does not copy the dictionary but refers to the buffer, which must then not be modified before this dictionary is closed
      */
     public ZstdDictDecompress(@NotNull ByteBuffer dict, boolean byReference) {
         this(dict, byReference, ZstdDictContentType.AUTO);
     }
 
     /**
-     * Create a new dictionary for use with fast decompress, interpreting its content as {@code type} says.
-     * If byReference is true, then the native code does not copy the data but keeps a reference to the byte buffer, which must then not be modified before this context has been closed.
+     * From what remains in a direct buffer.
      *
-     * @param dict   Direct ByteBuffer containing dictionary using position and limit to define range in buffer.
-     * @param byReference tell the native part to use the byte buffer directly and not copy the data when true.
-     * @param type   how to interpret the content of the dictionary
+     * @param byReference if true, zstd does not copy the dictionary but refers to the buffer, which must then not be modified before this dictionary is closed
      */
     public ZstdDictDecompress(@NotNull ByteBuffer dict, boolean byReference, @NotNull ZstdDictContentType type) {
-        java.util.Objects.requireNonNull(type, "type");
-        int pos = dict.position();
-        int length = dict.limit() - pos;
-        if (!dict.isDirect()) {
-            throw new IllegalArgumentException("dict must be a direct buffer");
-        }
-        if (length <= 0) {
-            throw new IllegalArgumentException("dict cannot be empty.");
-        }
-        initDirect(dict, pos, length, byReference ? 1 : 0, type.value());
-
-        Objects.requireCreated(nativePtr, "ZSTD_createDDict");
-        if (byReference) {
-            sharedDict = dict; // ensures the dict is not garbage collected while this object remains
-        }
-        // Ensures that even if ZstdDictDecompress is created and published through a race, no thread could observe
-        // nativePtr == 0.
-        storeFence();
+        super(createFromBuffer(dict, byReference, type), byReference ? dict : null);
+        id = findId(dict, type);
     }
 
+    private static long createFromArray(byte @NotNull [] dict, int offset, int length, @NotNull ZstdDictContentType type) {
+        checkPart(dict, offset, length);
+        int contentType = type.getValue();
+        long nativePtr = JniArrays.createDDict(dict, offset, length, contentType);
+        return Checks.requireCreated(nativePtr, "ZSTD_createDDict");
+    }
 
-    /**
-     * The raw {@code ZSTD_DDict*}. Package-private: it lets the JDK 22+ (FFM) variants pass the pointer to
-     * {@code ZSTD_DCtx_refDDict} directly, the way the JNI code reads it off this object with {@code GetLongField}.
-     */
-    long nativePtr() {
-        return nativePtr;
+    private static long createFromBuffer(@NotNull ByteBuffer dict, boolean byReference, @NotNull ZstdDictContentType type) {
+        checkBuffer(dict);
+        int offset = dict.position();
+        int length = dict.remaining();
+        int contentType = type.getValue();
+        long nativePtr = DecompressionNative.createDDictDirect(dict, offset, length, byReference, contentType);
+        return Checks.requireCreated(nativePtr, "ZSTD_createDDict");
+    }
+
+    private static long findId(byte @NotNull [] dict, int offset, int length, @NotNull ZstdDictContentType type) {
+        return type == ZstdDictContentType.RAW_CONTENT ? 0 : ZstdNative.getDictIdFromDict(dict, offset, length);
+    }
+
+    private static long findId(@NotNull ByteBuffer dict, @NotNull ZstdDictContentType type) {
+        return type == ZstdDictContentType.RAW_CONTENT ? 0 : Zstd.getDictIdFromDictDirect(dict);
+    }
+
+    /** What a frame header has to have for this dictionary, or 0 for raw content, which has no ID. */
+    long getId() {
+        return id;
     }
 
     @Override
-     void doClose() {
-        if (nativePtr != 0) {
-            free();
-            nativePtr = 0;
-            sharedDict = null;
-        }
+    void free(long nativePtr) {
+        DecompressionNative.freeDDict(nativePtr);
     }
 }

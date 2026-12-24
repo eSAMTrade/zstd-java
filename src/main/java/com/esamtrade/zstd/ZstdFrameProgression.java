@@ -2,15 +2,14 @@ package com.esamtrade.zstd;
 
 public class ZstdFrameProgression {
 
-    private long ingested;
-    private long consumed;
-    private long produced;
-    private long flushed;
-    private int currentJobID;
-    private int nbActiveWorkers;
+    private final long ingested;
+    private final long consumed;
+    private final long produced;
+    private final long flushed;
+    private final int currentJobID;
+    private final int nbActiveWorkers;
 
-    public ZstdFrameProgression(long ingested, long consumed, long produced, long flushed, int currentJobID,
-            int nbActiveWorkers) {
+    public ZstdFrameProgression(long ingested, long consumed, long produced, long flushed, int currentJobID, int nbActiveWorkers) {
         this.ingested = ingested;
         this.consumed = consumed;
         this.produced = produced;
@@ -27,8 +26,7 @@ public class ZstdFrameProgression {
     }
 
     /**
-     * The number of input bytes actually compressed.
-     * Note: ingested - consumed = amount of input data buffered internally, not yet compressed.
+     * The number of input bytes actually compressed. Note: ingested - consumed = amount of input data buffered internally, not yet compressed.
      */
     public long getConsumed() {
         return consumed;
@@ -61,5 +59,4 @@ public class ZstdFrameProgression {
     public int getNbActiveWorkers() {
         return nbActiveWorkers;
     }
-
 }

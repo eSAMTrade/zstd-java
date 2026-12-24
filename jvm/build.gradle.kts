@@ -66,7 +66,7 @@ dependencies {
 
 tasks.compileJava {
     options.release = 8
-    options.compilerArgs.add("-Xlint:unchecked")
+    options.compilerArgs.add("-Xlint:all,-options") // without the warning that Java 8 is old
 }
 
 tasks.compileTestJava {
@@ -80,7 +80,7 @@ val compileFfm = tasks.register<JavaCompile>("compileFfm") {
     classpath = files(tasks.compileJava) + sourceSets.main.get().compileClasspath
     destinationDirectory = layout.buildDirectory.dir("classes/java/ffm")
     options.release = ffmRelease
-    options.compilerArgs.add("-Xlint:unchecked")
+    options.compilerArgs.add("-Xlint:all,-restricted") // calling native code, which is restricted, is what these classes are for
     onlyIf("JDK $ffmRelease+") { hasFfm }
 }
 
@@ -283,7 +283,7 @@ tasks.withType<Jar>().matching { it.name == "sourcesJar" }.configureEach {
 tasks.javadoc {
     (options as StandardJavadocDocletOptions).apply {
         addStringOption("-release", "8")
-        addBooleanOption("Xdoclint:none", true)
+        addBooleanOption("Xdoclint:all,-missing", true)
     }
 }
 

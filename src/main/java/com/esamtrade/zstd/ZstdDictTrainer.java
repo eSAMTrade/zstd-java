@@ -7,32 +7,32 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class ZstdDictTrainer {
-    private final int allocatedSize;
-    private final ByteBuffer trainingSamples;
-    private final List<Integer> sampleSizes;
+    private final @NotNull ByteBuffer trainingSamples;
+    private final @NotNull List<Integer> sampleSizes = new ArrayList<>();
     private final int dictSize;
-    private long filledSize;
-    private int level;
+    private final int level;
 
-    public ZstdDictTrainer(int sampleSize, int dictSize) {
-        this(sampleSize, dictSize, Zstd.defaultCompressionLevel());
+    public ZstdDictTrainer(int samplesCapacity, int dictSize) {
+        this(samplesCapacity, dictSize, Zstd.defaultCompressionLevel());
     }
-    
-    public ZstdDictTrainer(int sampleSize, int dictSize, int level) {
-        trainingSamples = ByteBuffer.allocateDirect(sampleSize);
-        sampleSizes =  new ArrayList<Integer>();
-        this.allocatedSize = sampleSize;
+
+    /**
+     * @param samplesCapacity the room for all the samples together
+     * @param dictSize the most bytes that the dictionary can have
+     */
+    public ZstdDictTrainer(int samplesCapacity, int dictSize, int level) {
+        this.trainingSamples = ByteBuffer.allocateDirect(samplesCapacity);
         this.dictSize = dictSize;
         this.level = level;
     }
 
+    /** @return false if there is no more room for this sample, which is then not used */
     public synchronized boolean addSample(byte @NotNull [] sample) {
-        if (sample.length > allocatedSize - filledSize) {
+        if (sample.length > trainingSamples.remaining()) {
             return false;
         }
         trainingSamples.put(sample);
         sampleSizes.add(sample.length);
-        filledSize += sample.length;
         return true;
     }
 
@@ -41,14 +41,15 @@ public class ZstdDictTrainer {
     }
 
     public synchronized @NotNull ByteBuffer trainSamplesDirect(boolean legacy) throws ZstdException {
-        ByteBuffer dictBuffer = ByteBuffer.allocateDirect(dictSize);
-        long l = Zstd.trainFromBufferDirect(trainingSamples, copyToIntArray(sampleSizes), dictBuffer, legacy, level);
-        ZstdException.check(l);
-        if (l == 0) { // the legacy trainer does not call it an error
-            throw new ZstdException(Zstd.errDictionaryCreationFailed(), "Not enough samples for a dictionary");
+        ByteBuffer dict = ByteBuffer.allocateDirect(dictSize);
+        int[] sizes = sampleSizes.stream().mapToInt(Integer::intValue).toArray();
+        long size = Zstd.trainFromBufferDirect(trainingSamples, sizes, dict, legacy, level);
+        ZstdException.check(size);
+        if (size == 0) { // the legacy trainer does not call it an error
+            throw new ZstdException(ZstdConstants.ERROR_DICTIONARY_CREATION_FAILED, "Not enough samples for a dictionary");
         }
-        dictBuffer.limit((int) l);
-        return dictBuffer;
+        dict.limit((int) size);
+        return dict;
     }
 
     public byte @NotNull [] trainSamples() throws ZstdException {
@@ -56,19 +57,9 @@ public class ZstdDictTrainer {
     }
 
     public byte @NotNull [] trainSamples(boolean legacy) throws ZstdException {
-        ByteBuffer byteBuffer = trainSamplesDirect(legacy);
-        byte[] bytes = new byte[byteBuffer.remaining()];
-        byteBuffer.get(bytes);
+        ByteBuffer dict = trainSamplesDirect(legacy);
+        byte[] bytes = new byte[dict.remaining()];
+        dict.get(bytes);
         return bytes;
-    }
-
-    private int @NotNull [] copyToIntArray(@NotNull List<Integer> list) {
-        int[] ints = new int[list.size()];
-        int idx = 0;
-        for (Integer i: list) {
-            ints[idx] = i;
-            idx++;
-        }
-        return ints;
     }
 }

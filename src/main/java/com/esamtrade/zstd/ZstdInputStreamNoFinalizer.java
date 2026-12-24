@@ -1,316 +1,183 @@
 package com.esamtrade.zstd;
 
-import com.esamtrade.zstd.util.Native;
-
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.util.LinkedList;
 
 /**
- * InputStream filter that decompresses the data provided
- * by the underlying InputStream using Zstd compression.
- *
- * It does not support mark/reset methods. It also does not have finalizer,
- * so if you rely on finalizers to clean the native memory and release
- * buffers use `ZstdInputStream` instead.
+ * InputStream filter that decompresses the data. It does not support mark and reset.
+ * <p>
+ * It has no finalizer: if it is not closed, it leaks native memory. {@link ZstdInputStream} has one.
  */
-
 public class ZstdInputStreamNoFinalizer extends FilterInputStream {
 
-    static {
-        Native.load();
+    private final @NotNull ZstdDecompressCtx ctx;
+    private final boolean isContinuous;
+    private final @NotNull BufferPool bufferPool;
+    /** The compressed data that was read from the wrapped stream. */
+    private final @NotNull PooledArray src;
+    private int srcPos;
+    private int srcSize;
+    /** Whether zstd has given all that it can without more of the wrapped stream. */
+    private boolean needRead = true;
+    private boolean frameFinished = true;
+    private boolean isClosed;
+    /** A byte that {@link #available} had to decompress, or -1. */
+    private int nextByte = -1;
+    /** What every read has to give from now on. */
+    private @Nullable ZstdIOException nextError;
+
+    public static long recommendedDInSize() {
+        return ZstdConstants.DSTREAM_IN_SIZE;
     }
 
-    // Opaque pointer to Zstd context object
-    private final long stream;
-    private long dstPos = 0;
-    private long srcPos = 0;
-    private long srcSize = 0;
-    private boolean needRead = true;
-    private final @NotNull BufferPool bufferPool;
-    private final @NotNull ByteBuffer srcByteBuffer;
-    private final byte @NotNull [] src;
-    private final int srcOffset;
-    private final int srcCapacity;
+    public static long recommendedDOutSize() {
+        return ZstdConstants.DSTREAM_OUT_SIZE;
+    }
 
-    private boolean isContinuous = false;
-    private boolean frameFinished = true;
-    private boolean isClosed = false;
-    private boolean isMultiDict = false;
-    // What available() found: a byte that was already decompressed. Or the error that every read has to give from now on.
-    private int nextByte = -1;
-    private @Nullable ZstdIOException nextError;
-    // Where in the source buffer the frame starts that available() has begun to read ahead, if no read has followed.
-    private long nextFrame = -1;
-    // Dicts loaded while multi-dict mode was on. Native zstd keeps them in the DCtx's ddictSet, which it
-    // drops as a whole: when the mode is switched off, when a dict is loaded as bytes, and with the DCtx.
-    private LinkedList<ZstdDictDecompress> active_dicts =  new LinkedList<ZstdDictDecompress>();
-    // The dict loaded while in single-dict mode, if any. Native only references it as the current
-    // DCtx dict (never in ddictSet), so it can be released as soon as another dict replaces it.
-    private ZstdDictDecompress singleDict = null;
-
-    /* JNI methods */
-    public static native long recommendedDInSize();
-    public static native long recommendedDOutSize();
-    private static native long createDStream();
-    private static native long  freeDStream(long stream);
-    private native int  initDStream(long stream);
-    private static native long  resetDStream(long stream);
-    private native long  decompressStream(long stream, byte @NotNull [] dst, int dst_size, byte @NotNull [] src, int src_offset, int src_size);
-
-    /**
-     * create a new decompressing InputStream
-     * @param inStream the stream to wrap
-     */
     public ZstdInputStreamNoFinalizer(@NotNull InputStream inStream) throws IOException {
         this(inStream, NoPool.INSTANCE);
     }
 
-    /**
-     * create a new decompressing InputStream
-     * @param inStream the stream to wrap
-     * @param bufferPool the pool to fetch and return buffers
-     */
     public ZstdInputStreamNoFinalizer(@NotNull InputStream inStream, @NotNull BufferPool bufferPool) throws IOException {
-        super(inStream);
-        this.bufferPool = bufferPool;
-        this.srcByteBuffer = Zstd.getArrayBackedBuffer(bufferPool, (int) recommendedDInSize());
-        this.src = srcByteBuffer.array();
-        this.srcOffset = srcByteBuffer.arrayOffset() + srcByteBuffer.position();
-        this.srcCapacity = srcByteBuffer.remaining();
-        // memory barrier
-        synchronized(this) {
-            this.stream = Objects.requireCreated(createDStream(), "ZSTD_createDStream");
-            initDStream(stream);
-        }
+        this(inStream, ZstdDecompressOptions.getDefaults(), false, bufferPool);
+    }
+
+    /** Data that ends inside a frame is an error, and buffers are not recycled. */
+    public ZstdInputStreamNoFinalizer(@NotNull InputStream inStream, @NotNull ZstdDecompressOptions options) throws IOException {
+        this(inStream, options, false);
+    }
+
+    /** Buffers are not recycled. See the constructor with all the arguments. */
+    public ZstdInputStreamNoFinalizer(@NotNull InputStream inStream, @NotNull ZstdDecompressOptions options, boolean continuous) throws IOException {
+        this(inStream, options, continuous, NoPool.INSTANCE);
     }
 
     /**
-     * Don't break on unfinished frames
-     *
-     * Use case: decompressing files that are not yet finished writing and compressing
+     * @param inStream the stream to wrap
+     * @param options the settings of the decompression
+     * @param continuous whether data that ends inside a frame is the end of the stream and not an error, for a file that is still being written
+     * @param bufferPool where the stream takes its buffer from, and returns it when it is closed
+     * @throws ZstdIOException if zstd does not accept one of the settings
+     * @throws IllegalStateException if a prepared dictionary is closed
      */
-    public synchronized @NotNull ZstdInputStreamNoFinalizer setContinuous(boolean b) {
-        isContinuous = b;
-        return this;
+    public ZstdInputStreamNoFinalizer(@NotNull InputStream inStream, @NotNull ZstdDecompressOptions options, boolean continuous, @NotNull BufferPool bufferPool)
+            throws IOException {
+        super(inStream);
+        this.isContinuous = continuous;
+        this.bufferPool = bufferPool;
+        this.src = PooledArray.take(bufferPool, ZstdConstants.DSTREAM_IN_SIZE);
+        try {
+            this.ctx = ZstdIOException.convertFailure(() -> new ZstdDecompressCtx(options));
+        } catch (Throwable e) {
+            src.release();
+            throw e;
+        }
     }
 
-    public synchronized boolean getContinuous() {
-        return this.isContinuous;
+    public boolean getContinuous() {
+        return isContinuous;
     }
 
-    public synchronized @NotNull ZstdInputStreamNoFinalizer setDict(byte @NotNull [] dict) throws IOException {
+    private void ensureOpen() throws IOException {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
-        undoLookAhead();
-        ZstdIOException.check(Zstd.loadDictDecompress(stream, dict, dict.length));
-        releaseDicts();
-        return this;
     }
 
-    public synchronized @NotNull ZstdInputStreamNoFinalizer setDict(@NotNull ZstdDictDecompress dict) throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
-        undoLookAhead();
-        if (dict != null) {
-            dict.acquireSharedLock();
-        }
-        int size = Zstd.loadFastDictDecompress(stream, dict);
-        ZstdDictDecompress unused = dict;
-        if (!Zstd.isError(size)) {
-            // ZSTD_DCtx_refDDict dropped the previous current dict, and added this one to ddictSet in multi-dict mode
-            unused = singleDict;
-            singleDict = isMultiDict ? null : dict;
-            if (isMultiDict) {
-                active_dicts.addFirst(dict);
-            }
-        }
-        if (unused != null) {
-            unused.releaseSharedLock();
-        }
-        ZstdIOException.check(size);
-        return this;
-    }
-
-    public synchronized @NotNull ZstdInputStreamNoFinalizer setLongMax(int windowLogMax) throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
-        undoLookAhead();
-        ZstdIOException.check(Zstd.setDecompressionLongMax(stream, windowLogMax));
-        return this;
-    }
-
-    public synchronized @NotNull ZstdInputStreamNoFinalizer setRefMultipleDDicts(boolean useMultiple) throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
-        undoLookAhead();
-        int size = Zstd.setRefMultipleDDicts(stream, useMultiple);
-        ZstdIOException.check(size);
-        isMultiDict = useMultiple;
-        if (!useMultiple) {
-            releaseDictSet();
-        }
-        return this;
-    }
-
-    private void releaseDictSet() {
-        while (active_dicts.size() > 0) {
-            active_dicts.removeLast().releaseSharedLock();
-        }
-    }
-
-    private void releaseDicts() {
-        releaseDictSet();
-        if (singleDict != null) {
-            singleDict.releaseSharedLock();
-            singleDict = null;
-        }
-    }
-
-    /** Settings can change only between two frames. If available() went on from there, this goes back. */
-    private void undoLookAhead() throws IOException {
-        if (nextFrame >= 0) {
-            ZstdIOException.check(resetDStream(stream));
-            srcPos = nextFrame;
-            needRead = false;
-            frameFinished = true;
-            nextByte = -1;
-            nextError = null;
-            nextFrame = -1;
-        }
-    }
-
+    @Override
     public synchronized int read(byte @NotNull [] dst, int offset, int len) throws IOException {
-        // guard agains buffer overflows
-        if (offset < 0 || len < 0 || len > dst.length - offset) {
-            throw new IndexOutOfBoundsException("Requested length " + len
-                    + " from offset " + offset + " in buffer of size " + dst.length);
-        }
+        Checks.requireRange(offset, len, dst.length);
         if (len == 0) {
             return 0;
         }
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
+        ensureOpen();
         if (nextError != null) {
             throw nextError;
         }
-        nextFrame = -1;
-        if (nextByte >= 0) {
-            dst[offset] = (byte) nextByte;
-            nextByte = -1;
-            // and what else the frame has that can be had without reading the wrapped stream: no read goes on into the next frame
-            return len == 1 || needRead || frameFinished ? 1 : 1 + readInternal(dst, offset + 1, len - 1, false);
-        }
-        int result = 0;
-        while (result == 0) {
-            result = readInternal(dst, offset, len, true);
-        }
-        return result;
+        return nextByte < 0 ? readFrame(dst, offset, len) : readAfterAvailable(dst, offset, len);
     }
 
-    /** Without canRead it only takes what is already in this stream, and gives 0 if that is nothing. */
-    private int readInternal(byte @NotNull [] dst, int offset, int len, boolean canRead) throws IOException {
-        int dstSize = offset + len;
-        dstPos = offset;
-        long lastDstPos = -1;
+    /** Gives the byte that available() took, and what else the frame has that needs no read of the wrapped stream. No read goes on into the next frame. */
+    private int readAfterAvailable(byte @NotNull [] dst, int offset, int len) throws IOException {
+        dst[offset] = (byte) nextByte;
+        nextByte = -1;
+        return len == 1 || needRead || frameFinished ? 1 : 1 + decompress(dst, offset + 1, len - 1);
+    }
 
-        while (dstPos < dstSize && lastDstPos < dstPos) {
-            // we will read only if data from the upstream is available OR
-            // we have not yet produced any output
-            if (needRead && !canRead) {
+    /** Waits for the wrapped stream only until there is some data, which is of one frame. Returns -1 at the end. */
+    private int readFrame(byte @NotNull [] dst, int offset, int len) throws IOException {
+        int read = 0;
+        while (read < len) {
+            if (needRead) {
+                if (read > 0 && in.available() <= 0) {
+                    break;
+                }
+                if (!fillSource()) {
+                    return read > 0 ? read : -1;
+                }
+            }
+            int count = decompress(dst, offset + read, len - read);
+            read += count;
+            if (read > 0 && (frameFinished || count == 0)) { // to go on for nothing would only risk an error, and then what was read is lost
                 break;
             }
-            if (needRead && (in.available() > 0 || dstPos == offset)) {
-                srcSize = in.read(src, srcOffset, srcCapacity);
-                // The count is handed to native code as the source length: a wrapped stream
-                // that breaks the InputStream contract must not widen it past the buffer.
-                if (srcSize > srcCapacity) {
-                    throw new IOException("Underlying stream returned " + srcSize
-                            + " bytes, more than the " + srcCapacity + " requested");
-                }
-                srcPos = 0;
-                if (srcSize < 0) {
-                    srcSize = 0;
-                    if (frameFinished) {
-                        return -1;
-                    } else if (isContinuous) {
-                        srcSize = (int)(dstPos - offset);
-                        if (srcSize > 0) {
-                            return (int) srcSize;
-                        }
-                        return -1;
-                    } else {
-                        throw new ZstdIOException(Zstd.errCorruptionDetected(), "Truncated source");
-                    }
-                } else if (srcSize == 0) {
-                    continue;
-                } else {
-                    frameFinished = false;
-                }
-            }
-
-            if (isClosed) {
-                throw new IOException("Stream closed");
-            }
-
-            // Input left over after a finished frame is the start of the next one.
-            if (srcPos < srcSize) {
-                frameFinished = false;
-            }
-
-            lastDstPos = dstPos;
-            long size = decompressStream(stream, dst, dstSize, src, srcOffset, (int) srcSize);
-
-            if (Zstd.isError(size)) {
-                // For good: the positions are those from before the call, but what zstd did since then is lost.
-                nextError = new ZstdIOException(size);
-                throw nextError;
-            }
-
-            // we have completed a frame
-            if (size == 0) {
-                frameFinished = true;
-                // we need to read from the upstream only if we have consumed
-                // fully the source buffer
-                needRead = srcPos == srcSize;
-                return (int)(dstPos - offset);
-            } else {
-                // size > 0, so more input is required but there is data left in
-                // the decompressor buffers if we have not filled the dst buffer
-                needRead = dstPos < dstSize;
-            }
         }
-        return (int)(dstPos - offset);
+        return read;
     }
 
-    public synchronized int read() throws IOException {
+    /** Reads until there is some compressed data. Returns false at the end of the wrapped stream. */
+    private boolean fillSource() throws IOException {
+        int count = 0;
+        while (count == 0) {
+            count = in.read(src.array, src.offset, src.size);
+        }
+        // The count is handed to native code as the source length: a wrapped stream that breaks the InputStream contract must not widen it past the buffer.
+        if (count > src.size) {
+            throw new IOException("Underlying stream returned " + count + " bytes, more than the " + src.size + " requested");
+        }
+        srcPos = 0;
+        srcSize = Math.max(count, 0);
+        if (count < 0 && !frameFinished && !isContinuous) {
+            throw new ZstdIOException(ZstdConstants.ERROR_CORRUPTION_DETECTED, "Truncated source");
+        }
+        ensureOpen(); // reading from the wrapped stream can close this one
+        return count > 0;
+    }
+
+    /** One call of zstd, with what the source buffer has. After it the frame is finished, the destination is full or {@link #needRead} is true. */
+    private int decompress(byte @NotNull [] dst, int offset, int len) throws ZstdIOException {
+        long result = ctx.decompressArrayStream(dst, offset, len, src.array, src.offset + srcPos, srcSize - srcPos);
+        if (StreamResult.isError(result)) {
+            // For good: the positions are those from before the call, but what zstd did since then is lost.
+            nextError = new ZstdIOException(StreamResult.getError(result));
+            throw nextError;
+        }
+        int produced = StreamResult.getProduced(result);
+        srcPos += StreamResult.getConsumed(result);
+        frameFinished = StreamResult.isComplete(result);
+        needRead = frameFinished ? srcPos == srcSize : produced < len;
+        return produced;
+    }
+
+    @Override
+    public int read() throws IOException {
         byte[] oneByte = new byte[1];
         return read(oneByte, 0, 1) == 1 ? oneByte[0] & 0xff : -1;
     }
 
+    @Override
     public synchronized int available() throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
-        // There can be data in the decompressor or in the source buffer, or only input that gives none: the only way
-        // to know is to try. A wrong 1 would make a caller wait in read for the wrapped stream.
+        ensureOpen();
+        // There can be data in the decompressor or in the source buffer, or only input that gives none: the only way to know is to try. A wrong 1 would make a caller wait in read
+        // for the wrapped stream.
         byte[] oneByte = new byte[1];
         while (!needRead && nextByte < 0 && nextError == null) {
-            if (frameFinished) {
-                nextFrame = srcPos;
-            }
             try {
-                if (readInternal(oneByte, 0, 1, false) == 1) {
+                if (decompress(oneByte, 0, 1) == 1) {
                     nextByte = oneByte[0] & 0xff;
                 }
             } catch (ZstdIOException e) {
@@ -320,7 +187,7 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         return nextByte >= 0 || nextError != null ? 1 : in.available();
     }
 
-    /* we don't support mark/reset */
+    @Override
     public boolean markSupported() {
         return false;
     }
@@ -336,96 +203,60 @@ public class ZstdInputStreamNoFinalizer extends FilterInputStream {
         throw new IOException("mark/reset not supported");
     }
 
-    /* we can skip forward */
+    @Override
     public synchronized long skip(long numBytes) throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
+        ensureOpen();
         if (numBytes <= 0) {
             return 0;
         }
-        int bufferLen = (int) recommendedDOutSize();
-        if (bufferLen > numBytes) {
-            bufferLen = (int) numBytes;
-        }
-        ByteBuffer buf = Zstd.getArrayBackedBuffer(bufferPool, bufferLen);
-        long toSkip = numBytes;
+        int size = (int) Math.min(ZstdConstants.DSTREAM_OUT_SIZE, numBytes);
+        PooledArray skipped = PooledArray.take(bufferPool, size);
         try {
-            byte[] bufArray = buf.array();
-            int bufOffset = buf.arrayOffset() + buf.position();
-            int bufLength = buf.remaining();
-            while (toSkip > 0) {
-                int read = read(bufArray, bufOffset, (int) Math.min((long) bufLength, toSkip));
-                if (read < 0) {
-                    break;
-                }
-                toSkip -= read;
+            long left = numBytes;
+            int read = 0;
+            while (left > 0 && read >= 0) {
+                left -= read;
+                int count = (int) Math.min(skipped.size, left);
+                read = read(skipped.array, skipped.offset, count);
             }
+            return numBytes - left;
         } finally {
-            bufferPool.release(buf);
+            skipped.release();
         }
-        return numBytes - toSkip;
     }
 
     /**
-     * Reset the decompression stream to read from a new {@link InputStream}.
+     * Reads another compressed stream from now on, without closing the previous one. The settings and the dictionaries stay.
+     * <p>
+     * This is for pools of streams: it reuses the native memory, of which the largest part is the window.
      *
-     * This reuses the existing native {@code ZSTD_DStream} context, including its
-     * internal window buffer and any previously loaded dictionary. The native context
-     * is reset via {@code ZSTD_DCtx_reset} with {@code ZSTD_reset_session_only},
-     * which resets the session state without freeing or reallocating the window buffer
-     * and without clearing loaded dictionaries or parameters.
-     * If the next frame's window size fits within the existing buffer, no native memory
-     * allocation occurs at all.
-     *
-     * Previously configured settings such as {@link #setContinuous(boolean)} and
-     * loaded dictionaries are preserved across the reset.
-     *
-     * The previous {@link InputStream} is not closed; the caller is responsible
-     * for its lifecycle.
-     *
-     * This is intended for pooling: instead of creating a new
-     * {@code ZstdInputStreamNoFinalizer} (which calls {@code ZSTD_createDStream} +
-     * {@code malloc}) for each compressed stream and then closing it (which calls
-     * {@code ZSTD_freeDStream} + {@code free}), callers can keep a single instance
-     * and call {@link #resetSession(InputStream)} with each new input stream.
-     *
-     * @param newInput the new compressed input stream to decompress
-     * @return the old input stream
-     * @throws IOException if the stream has been closed or the native reset fails
+     * @return the previous wrapped stream
+     * @throws IOException if this stream is closed
      */
-    public synchronized InputStream resetSession(@NotNull InputStream newInput) throws IOException {
-        if (isClosed) {
-            throw new IOException("Stream closed");
-        }
-        // Reset the native context first so that on error the stream object
-        // remains bound to the previous InputStream and is still usable.
-        long size = resetDStream(stream);
-        ZstdIOException.check(size);
-        InputStream oldInputStream = this.in;
-        this.in = newInput;
-        this.dstPos = 0;
-        this.srcPos = 0;
-        this.srcSize = 0;
-        this.needRead = true;
-        this.frameFinished = true;
-        this.nextByte = -1;
-        this.nextError = null;
-        this.nextFrame = -1;
-        return oldInputStream;
+    public synchronized @NotNull InputStream resetSession(@NotNull InputStream newInput) throws IOException {
+        ensureOpen();
+        ctx.reset();
+        InputStream oldInput = in;
+        in = newInput;
+        srcPos = 0;
+        srcSize = 0;
+        needRead = true;
+        frameFinished = true;
+        nextByte = -1;
+        nextError = null;
+        return oldInput;
     }
 
+    @Override
     public synchronized void close() throws IOException {
         if (isClosed) {
             return;
         }
         isClosed = true;
-        try {
-            freeDStream(stream); // before the dictionaries, as it refers to them
-            releaseDicts();
-            bufferPool.release(srcByteBuffer);
-        } finally {
-            in.close();
-        }
+        Closeables.closeBoth(this::free, in);
+    }
+
+    private void free() throws IOException {
+        Closeables.closeBoth(ctx, src::release);
     }
 }

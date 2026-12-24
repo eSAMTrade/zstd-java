@@ -3,13 +3,14 @@ package com.esamtrade.zstd;
 import org.jetbrains.annotations.NotNull;
 
 public class ZstdException extends RuntimeException {
-    private long code;
+    private static final long serialVersionUID = 6128058931340806741L;
+
+    private final long code;
 
     /**
      * Construct a ZstdException from the result of a Zstd library call.
      *
-     * The error code and message are automatically looked up using
-     * Zstd.getErrorCode and Zstd.getErrorName.
+     * The error code and message are automatically looked up using Zstd.getErrorCode and Zstd.getErrorName.
      *
      * @param result the return value of a Zstd library call
      */
@@ -20,8 +21,7 @@ public class ZstdException extends RuntimeException {
     /**
      * Construct a ZstdException with a manually-specified error code and message.
      *
-     * No transformation of either the code or message is done. It is advised
-     * that one of the Zstd.err*() is used to obtain a stable error code.
+     * No transformation of either the code or message is done. It is advised that one of the Zstd.err*() is used to obtain a stable error code.
      *
      * @param code a Zstd error code
      * @param message the exception's message
@@ -33,7 +33,7 @@ public class ZstdException extends RuntimeException {
 
     /** Returns the result of a Zstd library call, unless it is an error. */
     static long check(long result) {
-        if (Zstd.isError(result)) {
+        if (Checks.isError(result)) {
             throw new ZstdException(result);
         }
         return result;
@@ -42,10 +42,8 @@ public class ZstdException extends RuntimeException {
     /**
      * Get the Zstd error code that caused the exception.
      *
-     * This will likely correspond to one of the Zstd.err*() methods, but the
-     * Zstd library may return error codes that are not yet stable. In such
-     * cases, this method will return the code reported by Zstd, but it will
-     * not correspond to any of the Zstd.err*() methods.
+     * This will likely correspond to one of the Zstd.err*() methods, but the Zstd library may return error codes that are not yet stable. In such cases, this method will return
+     * the code reported by Zstd, but it will not correspond to any of the Zstd.err*() methods.
      *
      * @return a Zstd error code
      */

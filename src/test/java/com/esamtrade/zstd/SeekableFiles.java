@@ -6,6 +6,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -33,8 +34,6 @@ final class SeekableFiles {
     private SeekableFiles() {
     }
 
-    // ---------------------------------------------------------------- data
-
     /** A JSON array of exactly the given size: order book updates, then padding inside the last string. */
     static byte[] json(int size) {
         Random random = new Random(1);
@@ -55,8 +54,6 @@ final class SeekableFiles {
         return bytes;
     }
 
-    // ---------------------------------------------------------------- an independent reader of the format
-
     static final class Frame {
         final byte[] compressed;
         final int dataSize;
@@ -74,27 +71,32 @@ final class SeekableFiles {
 
         /** Number of blocks, from the block headers of the zstd frame. */
         int blocks() {
-            ByteBuffer b = ByteBuffer.wrap(compressed).order(ByteOrder.LITTLE_ENDIAN);
-            assertEquals(0xFD2FB528, b.getInt());
-            int descriptor = b.get() & 0xFF;
-            int singleSegment = (descriptor >> 5) & 1;
-            int contentSize = descriptor >> 6 == 0 ? singleSegment : 1 << (descriptor >> 6);
-            skip(b, 1 - singleSegment + new int[] {0, 1, 2, 4}[descriptor & 3] + contentSize);
-            int count = 0;
-            boolean last = false;
-            while (!last) {
-                int header = (b.get() & 0xFF) | (b.get() & 0xFF) << 8 | (b.get() & 0xFF) << 16;
-                last = (header & 1) == 1;
-                boolean isRle = ((header >> 1) & 3) == 1;
-                skip(b, isRle ? 1 : header >> 3);
-                count++;
-            }
-            if ((descriptor & 4) != 0) {
-                skip(b, 4);
-            }
-            assertFalse(b.hasRemaining(), "the frame ends where the seek table says");
-            return count;
+            return blockStarts(compressed).size();
         }
+    }
+
+    /** Where the block headers of a whole frame are in it. */
+    static List<Integer> blockStarts(byte[] compressed) {
+        ByteBuffer b = ByteBuffer.wrap(compressed).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(0xFD2FB528, b.getInt());
+        int descriptor = b.get() & 0xFF;
+        int singleSegment = (descriptor >> 5) & 1;
+        int contentSize = descriptor >> 6 == 0 ? singleSegment : 1 << (descriptor >> 6);
+        skip(b, 1 - singleSegment + new int[] {0, 1, 2, 4}[descriptor & 3] + contentSize);
+        List<Integer> starts = new ArrayList<>();
+        boolean last = false;
+        while (!last) {
+            starts.add(b.position());
+            int header = (b.get() & 0xFF) | (b.get() & 0xFF) << 8 | (b.get() & 0xFF) << 16;
+            last = (header & 1) == 1;
+            boolean isRle = ((header >> 1) & 3) == 1;
+            skip(b, isRle ? 1 : header >> 3);
+        }
+        if ((descriptor & 4) != 0) {
+            skip(b, 4);
+        }
+        assertFalse(b.hasRemaining(), "the frame ends where the seek table says");
+        return starts;
     }
 
     /** Through Buffer: ByteBuffer has its own position(int) only since Java 9. */
@@ -150,6 +152,18 @@ final class SeekableFiles {
         return file(frames, old.checksum != null);
     }
 
+    /** A copy of a file as it was written before zstd's own checksum was on: only the seek table has checksums. */
+    static byte[] withoutFrameChecksums(byte[] file) {
+        List<Frame> frames = parse(file);
+        for (int i = 0; i < frames.size(); i++) {
+            Frame old = frames.get(i);
+            byte[] plain = Arrays.copyOf(old.compressed, old.compressed.length - 4);
+            plain[4] &= ~4; // the checksum flag of the frame header
+            frames.set(i, new Frame(plain, old.dataSize, old.checksum));
+        }
+        return file(frames, true);
+    }
+
     static int[] dataSizes(List<Frame> frames) {
         return frames.stream().mapToInt(frame -> frame.dataSize).toArray();
     }
@@ -165,12 +179,11 @@ final class SeekableFiles {
 
     /** With the plain zstd stream, which knows nothing about seek tables. */
     static byte[] decompressAll(byte[] file, boolean continuous) throws IOException {
-        try (InputStream in = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(file)).setContinuous(continuous)) {
+        ZstdDecompressOptions options = ZstdDecompressOptions.builder().build();
+        try (InputStream in = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(file), options, continuous)) {
             return readAll(in);
         }
     }
-
-    // ---------------------------------------------------------------- helpers
 
     interface Opener {
         ZstdSeekableOutputStream open(OutputStream out) throws IOException;
@@ -200,22 +213,24 @@ final class SeekableFiles {
     }
 
     static final class Repaired {
+        final ZstdRepairResult result;
         final long size;
         final byte[] file;
 
-        Repaired(long size, byte[] file) {
-            this.size = size;
+        Repaired(ZstdRepairResult result, byte[] file) {
+            this.result = result;
+            this.size = result.getRecoveredSize();
             this.file = file;
         }
     }
 
     static Repaired repair(byte[] damaged, boolean checksum) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        long size;
+        ZstdRepairResult result;
         try (ZstdSeekableOutputStream out = new ZstdSeekableOutputStream(bytes, 3, 0, 0, checksum, false)) {
-            size = ZstdSeekableOutputStream.repair(new MemorySource(damaged), out);
+            result = ZstdSeekableOutputStream.repair(new MemorySource(damaged), out);
         }
-        return new Repaired(size, bytes.toByteArray());
+        return new Repaired(result, bytes.toByteArray());
     }
 
     static ZstdSeekableInputStream open(byte[] file) throws IOException {
@@ -348,6 +363,18 @@ final class SeekableFiles {
         @Override
         public void close() {
             closed = true;
+        }
+    }
+
+    interface VoidAction {
+        void run() throws IOException;
+    }
+
+    static void unchecked(VoidAction action) {
+        try {
+            action.run();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 }

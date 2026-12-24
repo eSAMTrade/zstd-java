@@ -8,209 +8,148 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
+/** What the streams between buffers that have no finalizer share. If they are not closed, they leak native memory. */
 public abstract class BaseZstdBufferDecompressingStreamNoFinalizer implements Closeable {
-    protected long stream;
-    protected @Nullable ByteBuffer source;
-    protected boolean closed = false;
-    private boolean finishedFrame = false;
-    private boolean streamEnd = false;
+
     /** libzstd gives up after as many calls without progress, but not before it has read a whole frame header. */
     private static final int MAX_READS_WITHOUT_PROGRESS = 16;
-    private int readsWithoutProgress;
-    /** ZSTD_error_noForwardProgress_destFull and _inputEmpty, for calls that had nothing to do. The stream can go on after these. */
-    private static final int ERROR_NO_ROOM = 80;
-    private static final int ERROR_NO_INPUT = 82;
-    /** Any other error, which every read has to give from then on. */
-    private @Nullable ZstdIOException error;
-    private boolean inFrame = false;
-    // Keep reference to the active dict so it is not garbage collected
-    private @Nullable ZstdDictDecompress active_dict;
-    /**
-     * This field is set by the native call to represent the number of bytes consumed from {@link #source} buffer.
-     * <p>
-     * Package-private, not private, so the JDK 22+ subclasses can set it themselves, for the calls that have no
-     * native code to do it. Not {@code protected}, which would make it public API of this class.
-     */
-    int consumed;
-    /**
-     * This field is set by the native call to represent the number of bytes produced into the target buffer.
-     * <p>
-     * See the note on {@link #consumed} for why this is package-private.
-     */
-    int produced;
 
-    BaseZstdBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source) {
+    protected @Nullable ByteBuffer source;
+    protected boolean closed;
+    private final @NotNull ZstdDecompressCtx ctx;
+    /** Whether the source and the target have to be direct buffers. If not, neither can be one. */
+    private final boolean direct;
+    private boolean finishedFrame;
+    private boolean streamEnd;
+    private boolean inFrame;
+    private int readsWithoutProgress;
+    /** What every read has to give from then on. */
+    private @Nullable ZstdIOException error;
+
+    BaseZstdBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source, boolean direct) {
+        this(requireKind(source, "Source", direct), new ZstdDecompressCtx(), direct);
+    }
+
+    BaseZstdBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source, @NotNull ZstdDecompressOptions options, boolean direct) throws IOException {
+        this(requireKind(source, "Source", direct), ZstdIOException.convertFailure(() -> new ZstdDecompressCtx(options)), direct);
+    }
+
+    private BaseZstdBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source, @NotNull ZstdDecompressCtx ctx, boolean direct) {
         this.source = source;
+        this.ctx = ctx;
+        this.direct = direct;
+    }
+
+    private static @NotNull ByteBuffer requireKind(@NotNull ByteBuffer buffer, @NotNull String name, boolean direct) {
+        if (buffer.isDirect() != direct) {
+            throw new IllegalArgumentException(name + " buffer should be a " + (direct ? "direct" : "non-direct") + " buffer");
+        }
+        return buffer;
     }
 
     /**
-     * Override this method in case the byte buffer passed to the constructor might not contain the full compressed stream
+     * Override this method in case the byte buffer passed to the constructor might not contain the full compressed stream.
      *
-     * @param toRefill current buffer
-     * @return either the current buffer (but refilled and flipped if there was new content) or a new buffer.
+     * @param toRefill the current source, which is empty
+     * @return either the same buffer, refilled and flipped if there was new content, or another one
      */
     protected @NotNull ByteBuffer refill(@NotNull ByteBuffer toRefill) {
         return toRefill;
     }
 
-    /**
-     * @return false if all data is processed and no more data is available from the {@link #source}
-     */
-    public boolean hasRemaining() {
-        return this.source != null && !streamEnd && (this.source.hasRemaining() || !finishedFrame);
-    }
-
-    public synchronized @NotNull BaseZstdBufferDecompressingStreamNoFinalizer setDict(byte @NotNull [] dict) throws IOException {
-        Objects.requireNonNull(dict, "dict");
-        if (closed) {
-            throw new IOException("Stream closed");
-        }
-        ZstdIOException.check(Zstd.loadDictDecompress(stream, dict, dict.length));
-        if (active_dict != null) {
-            active_dict.releaseSharedLock();
-            active_dict = null;
-        }
-        return this;
-    }
-
-    public synchronized @NotNull BaseZstdBufferDecompressingStreamNoFinalizer setDict(@NotNull ZstdDictDecompress dict) throws IOException {
-        Objects.requireNonNull(dict, "dict");
-        if (closed) {
-            throw new IOException("Stream closed");
-        }
-        dict.acquireSharedLock();
-        long size = Zstd.loadFastDictDecompress(stream, dict);
-        if (Zstd.isError(size)) {
-            dict.releaseSharedLock();
-            throw new ZstdIOException(size);
-        }
-        if (active_dict != null) {
-            active_dict.releaseSharedLock();
-        }
-        active_dict = dict;
-        return this;
+    /** Whether {@link #read} can give more: false after the last frame of the {@link #source} has ended, and after this is closed. */
+    public synchronized boolean hasRemaining() {
+        return source != null && !streamEnd && (source.hasRemaining() || !finishedFrame);
     }
 
     /**
-     * Set the value of zstd parameter <code>ZSTD_d_windowLogMax</code>.
+     * Decompresses from the source into what remains in the target, and moves the positions of both. One call decompresses at most one frame, and can also give less than what the
+     * target has room for, so call it while {@link #hasRemaining()} is true. If the source is empty after that, {@link #refill} is called for the next one.
      *
-     * @param windowLogMax maximum window size, expressed as power of 2. It is about the memory for a window, so a frame
-     *                     that can be decompressed without one, directly into the target buffer, is not refused.
-     * @return this instance of {@link BaseZstdBufferDecompressingStreamNoFinalizer}
-     * @throws ZstdIOException if there is an error while setting the configuration natively.
-     *
-     * @see <a href="https://github.com/facebook/zstd/blob/0525d1cec64a8df749ff293ee476f616de79f7b0/lib/zstd.h#L606"> Zstd's ZSTD_d_windowLogMax parameter</a>
+     * @return the number of bytes put into the target
+     * @throws ZstdIOException if the data is not valid
+     * @throws IllegalArgumentException if the source or the target is not of the kind of buffer that this stream takes, or if the target is read-only
+     * @throws IOException if the stream is closed
      */
-    public synchronized @NotNull BaseZstdBufferDecompressingStreamNoFinalizer setLongMax(int windowLogMax) throws IOException {
-        if (closed) {
-            throw new IOException("Stream closed");
-        }
-        ZstdIOException.check(Zstd.setDecompressionLongMax(stream, windowLogMax));
-        return this;
-    }
-
-    synchronized int readInternal(@NotNull ByteBuffer target, boolean isDirectBufferRequired) throws IOException {
-        if (closed) {
-            throw new IOException("Stream closed");
-        }
-        if (target.isReadOnly()) {
-            throw new IllegalArgumentException("Target buffer should be writable");
-        }
+    public synchronized int read(@NotNull ByteBuffer target) throws IOException {
+        requireUsable(target);
         if (streamEnd) {
             return 0;
         }
         if (error != null) {
             throw error;
         }
+        long result = decompress(target);
+        if (!source.hasRemaining()) {
+            refillSource();
+        }
+        if (!closed) { // by refill
+            updateState(result, target);
+        }
+        return StreamResult.getProduced(result);
+    }
 
-        ByteBuffer source = this.source;
-        if (source == null) {
+    private void requireUsable(@NotNull ByteBuffer target) throws IOException {
+        requireKind(target, "Target", direct);
+        if (closed) {
             throw new IOException("Stream closed");
         }
-        long remaining = decompressStream(stream, target, target.position(), target.remaining(), source, source.position(), source.remaining());
-        if (Zstd.isError(remaining)) {
-            ZstdIOException e = new ZstdIOException(remaining);
-            if (e.getErrorCode() != ERROR_NO_ROOM && e.getErrorCode() != ERROR_NO_INPUT) {
+        if (target.isReadOnly()) {
+            throw new IllegalArgumentException("Target buffer should be writable");
+        }
+        if (!direct && !source.hasArray()) {
+            throw new IllegalArgumentException("provided source ByteBuffer lacks array");
+        }
+    }
+
+    /** One call of zstd, which also moves the positions of the buffers. */
+    private long decompress(@NotNull ByteBuffer target) throws ZstdIOException {
+        long result = ctx.decompressStream(target, source);
+        if (StreamResult.isError(result)) {
+            ZstdIOException e = new ZstdIOException(StreamResult.getError(result));
+            long code = e.getErrorCode();
+            if (code != ZstdConstants.ERROR_NO_FORWARD_PROGRESS_DEST_FULL && code != ZstdConstants.ERROR_NO_FORWARD_PROGRESS_INPUT_EMPTY) {
                 error = e;
             }
             throw e;
         }
+        StreamResult.movePositions(result, target, source);
+        return result;
+    }
 
-        source.position(source.position() + consumed);
-        target.position(target.position() + produced);
-
-        if (!source.hasRemaining()) {
-            source = refill(source);
-            if (closed) {
-                return produced; // and nothing remains
-            }
-            this.source = source;
-            if (!isDirectBufferRequired && source.isDirect()) {
-                throw new IllegalArgumentException("Source buffer should be a non-direct buffer");
-            }
-            if (isDirectBufferRequired && !source.isDirect()) {
-                throw new IllegalArgumentException("Source buffer should be a direct buffer");
-            }
+    private void refillSource() {
+        ByteBuffer next = refill(source);
+        if (!closed) {
+            Objects.requireNonNull(next, "refill returned null");
+            source = next;
+            requireKind(next, "Source", direct);
         }
+    }
 
-        finishedFrame = remaining == 0;
-        inFrame = !finishedFrame && (inFrame || consumed > 0);
-        if (finishedFrame) {
-            // nothing left, so at end of the stream
-            streamEnd = !source.hasRemaining();
-        }
+    private void updateState(long result, @NotNull ByteBuffer target) throws ZstdIOException {
+        finishedFrame = StreamResult.isComplete(result);
+        boolean hasConsumed = StreamResult.getConsumed(result) > 0;
+        inFrame = !finishedFrame && (inFrame || hasConsumed);
+        streamEnd = finishedFrame && !source.hasRemaining();
+        boolean hasProgress = hasConsumed || StreamResult.getProduced(result) > 0 || source.hasRemaining() || !target.hasRemaining();
+        checkProgress(hasProgress);
+    }
 
-        if (consumed > 0 || produced > 0 || source.hasRemaining() || !target.hasRemaining()) {
+    private void checkProgress(boolean hasProgress) throws ZstdIOException {
+        if (hasProgress) {
             readsWithoutProgress = 0;
         } else if (++readsWithoutProgress == MAX_READS_WITHOUT_PROGRESS) {
             if (inFrame) {
-                throw new ZstdIOException(Zstd.errCorruptionDetected(), "Truncated source");
+                throw new ZstdIOException(ZstdConstants.ERROR_CORRUPTION_DETECTED, "Truncated source");
             }
             streamEnd = true;
         }
-
-        return produced;
     }
 
     @Override
     public synchronized void close() {
-        if (!closed) {
-            try {
-                freeDStream(stream);
-            } finally {
-                closed = true;
-                source = null; // help GC with realizing the buffer can be released
-                if (active_dict != null) {
-                    active_dict.releaseSharedLock();
-                    active_dict = null;
-                }
-            }
-        }
+        closed = true;
+        source = null; // help GC with realizing the buffer can be released
+        ctx.close();
     }
-
-    /**
-     * Reads the content of the de-compressed stream into the target buffer.
-     * <p>This method will block until the chunk of compressed data stored in {@link #source} has been decompressed and
-     * written into the target buffer. After each execution, this method will refill the {@link #source} buffer, using
-     * {@link #refill(ByteBuffer)}.
-     *<p>To read the full stream of decompressed data, this method should be called in a loop while {@link #hasRemaining()}
-     * is <code>true</code>.
-     *<p>The target buffer will be written starting from {@link ByteBuffer#position()}. The {@link ByteBuffer#position()}
-     * of source and the target buffers will be modified to represent the data read and written respectively.
-     *
-     * @param target buffer to store the read bytes from uncompressed stream.
-     * @return the number of bytes read into the target buffer.
-     * @throws ZstdIOException if an error occurs while reading.
-     * @throws IllegalArgumentException if provided source or target buffers are incorrectly configured, or the target is read-only.
-     * @throws IOException if the stream is closed before reading.
-     */
-    public abstract int read(@NotNull ByteBuffer target) throws IOException;
-
-    abstract long createDStream();
-
-    abstract long freeDStream(long stream);
-
-    abstract long initDStream(long stream);
-
-    abstract long decompressStream(long stream, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize);
 }

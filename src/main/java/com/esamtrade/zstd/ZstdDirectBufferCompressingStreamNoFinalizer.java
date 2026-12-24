@@ -1,7 +1,5 @@
 package com.esamtrade.zstd;
 
-import com.esamtrade.zstd.util.Native;
-
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -10,32 +8,31 @@ import java.io.Flushable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+/** Compresses from direct buffers into direct buffers. It has no finalizer: if it is not closed, it leaks native memory. {@link ZstdDirectBufferCompressingStream} has one. */
 public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, Flushable {
 
-    static {
-        Native.load();
-    }
+    private static final @NotNull ByteBuffer NO_INPUT = ByteBuffer.allocateDirect(0);
 
     private @Nullable ByteBuffer target;
-    private final long stream;
-
-    /**
-     * This method should flush the buffer and either return the same buffer (but cleared) or a new buffer
-     * that should be used from then on.
-     * @param toFlush buffer that has to be flushed (or most cases, you want to call {@link ByteBuffer#flip()} first)
-     * @return the new buffer to use, for most cases the same as the one passed in, after a call to {@link ByteBuffer#clear()}.
-     */
-    protected @NotNull ByteBuffer flushBuffer(@NotNull ByteBuffer toFlush) throws IOException {
-        return toFlush;
-    }
+    private final @NotNull ZstdCompressCtx ctx;
+    private boolean closed;
+    /** Without any call of {@link #compress} nothing is written, not even an empty frame. */
+    private boolean started;
 
     public ZstdDirectBufferCompressingStreamNoFinalizer(@NotNull ByteBuffer target, int level) throws IOException {
-        this.target = checkTarget(target);
-        this.level = level;
-        stream = Objects.requireCreated(createCStream(), "ZSTD_createCStream");
+        this(target, ZstdCompressOptions.builder().level(level).build());
     }
 
-    private static @NotNull ByteBuffer checkTarget(@NotNull ByteBuffer target) {
+    /**
+     * @throws ZstdIOException if zstd does not accept one of the settings
+     * @throws IllegalStateException if the prepared dictionary is closed
+     */
+    public ZstdDirectBufferCompressingStreamNoFinalizer(@NotNull ByteBuffer target, @NotNull ZstdCompressOptions options) throws IOException {
+        this.target = requireUsable(target);
+        this.ctx = ZstdIOException.convertFailure(() -> new ZstdCompressCtx(options));
+    }
+
+    private static @NotNull ByteBuffer requireUsable(@NotNull ByteBuffer target) {
         if (!target.isDirect()) {
             throw new IllegalArgumentException("Target buffer should be a direct buffer");
         }
@@ -45,146 +42,97 @@ public class ZstdDirectBufferCompressingStreamNoFinalizer implements Closeable, 
         return target;
     }
 
-    public static int recommendedOutputBufferSize() { return (int)recommendedCOutSize(); }
-
-    private int consumed = 0;
-    private int produced = 0;
-    private boolean closed = false;
-    private boolean initialized = false;
-    private int level = Zstd.defaultCompressionLevel();
-    private byte @Nullable [] dict = null;
-    private @Nullable ZstdDictCompress fastDict = null;
-
-    /* JNI methods */
-    private static native long recommendedCOutSize();
-    private static native long createCStream();
-    private static native long  freeCStream(long ctx);
-    private native long initCStream(long ctx, int level);
-    private native long initCStreamWithDict(long ctx, byte @NotNull [] dict, int dict_size, int level);
-    private native long initCStreamWithFastDict(long ctx, @NotNull ZstdDictCompress dict);
-    private native long compressDirectByteBuffer(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize);
-    private native long flushStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize);
-    private native long endStream(long ctx, @NotNull ByteBuffer dst, int dstOffset, int dstSize);
-
-    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(byte @NotNull [] dict) {
-        checkCanSetDict();
-        this.dict = dict;
-        releaseFastDict();
-        return this;
+    /**
+     * Takes away the compressed data, and returns the buffer for what follows. Override it unless the target has room for everything.
+     *
+     * @param toFlush the current target. In most cases you want to call {@link ByteBuffer#flip()} first.
+     * @return the next target: in most cases the same buffer, after a call to {@link ByteBuffer#clear()}
+     */
+    protected @NotNull ByteBuffer flushBuffer(@NotNull ByteBuffer toFlush) throws IOException {
+        return toFlush;
     }
 
-    private void checkCanSetDict() {
-        if (closed) {
-            throw new IllegalStateException("Stream closed");
-        }
-        if (initialized) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-    }
-
-    private void releaseFastDict() {
-        if (fastDict != null) {
-            fastDict.releaseSharedLock();
-            fastDict = null;
-        }
-    }
-
-    public synchronized @NotNull ZstdDirectBufferCompressingStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) {
-        checkCanSetDict();
-        dict.acquireSharedLock();
-        this.dict = null;
-        releaseFastDict();
-        this.fastDict = dict;
-        return this;
+    public static int recommendedOutputBufferSize() {
+        return ZstdConstants.CSTREAM_OUT_SIZE;
     }
 
     public synchronized void compress(@NotNull ByteBuffer source) throws IOException {
         if (!source.isDirect()) {
             throw new IllegalArgumentException("Source buffer should be a direct buffer");
         }
-        if (closed) {
-            throw new IOException("Stream closed");
-        }
-        if (!initialized) {
-            long result = 0;
-            ZstdDictCompress fastDict = this.fastDict;
-            if (fastDict != null) {
-                result = initCStreamWithFastDict(stream, fastDict);
-            } else if (dict != null) {
-                result = initCStreamWithDict(stream, dict, dict.length, level);
-            } else {
-                result = initCStream(stream, level);
-            }
-            ZstdIOException.check(result);
-            initialized = true;
-        }
+        ensureOpen();
+        started = true;
         while (source.hasRemaining()) {
             if (!target.hasRemaining()) {
-                flushTarget(true);
+                flushTargetForMore();
             }
-            long result = compressDirectByteBuffer(stream, target, target.position(), target.remaining(), source, source.position(), source.remaining());
-            ZstdIOException.check(result);
-            target.position(target.position() + produced);
-            source.position(source.position() + consumed);
+            compress(source, EndDirective.CONTINUE);
         }
     }
 
-    /** Hands the target over to flushBuffer, which can also close this stream, and takes the next one. */
-    private void flushTarget(boolean moreToWrite) throws IOException {
-        ByteBuffer next = flushBuffer(target);
+    private void ensureOpen() throws IOException {
+        ctx.ensureNotBusy();
         if (closed) {
-            if (moreToWrite) {
-                throw new IOException("Stream closed");
-            }
-            return;
+            throw new IOException("Stream closed");
         }
-        target = checkTarget(next);
-        if (moreToWrite && !target.hasRemaining()) {
+    }
+
+    /** Returns {@link StreamResult#isComplete}. */
+    private boolean compress(@NotNull ByteBuffer source, @NotNull EndDirective endOp) throws IOException {
+        long result = StreamResult.check(ctx.compressDirectStream(target, source, endOp));
+        StreamResult.movePositions(result, target, source);
+        return StreamResult.isComplete(result);
+    }
+
+    private void drain(@NotNull EndDirective endOp) throws IOException {
+        while (!compress(NO_INPUT, endOp)) {
+            flushTargetForMore();
+        }
+        flushTarget();
+    }
+
+    /** Hands the target over to flushBuffer, which can also close this stream, and takes the next one. */
+    private void flushTarget() throws IOException {
+        ByteBuffer next = flushBuffer(target);
+        if (!closed) {
+            target = requireUsable(next);
+        }
+    }
+
+    private void flushTargetForMore() throws IOException {
+        flushTarget();
+        if (closed) {
+            throw new IOException("Stream closed");
+        }
+        if (!target.hasRemaining()) {
             throw new IOException("The target buffer has no more space, even after flushing, and there are still bytes to compress");
         }
     }
 
+    /** Puts everything received so far into the target, and calls {@link #flushBuffer}. */
     @Override
     public synchronized void flush() throws IOException {
-        if (closed) {
-            throw new IOException("Already closed");
-        }
-        if (initialized) {
-            long needed;
-            do {
-                needed = flushStream(stream, target, target.position(), target.remaining());
-                ZstdIOException.check(needed);
-                target.position(target.position() + produced);
-                flushTarget(needed > 0);
-            }
-            while (needed > 0);
+        ensureOpen();
+        if (started) {
+            drain(EndDirective.FLUSH);
         }
     }
 
+    /** Also ends the frame, unless {@link #compress} was never called. */
     @Override
     public synchronized void close() throws IOException {
-        if (!closed) {
-            try {
-                if (initialized) {
-                    long needed;
-                    do {
-                        needed = endStream(stream, target, target.position(), target.remaining());
-                        ZstdIOException.check(needed);
-                        target.position(target.position() + produced);
-                        flushTarget(needed > 0);
-                    } while (needed > 0);
-                }
+        ctx.ensureNotBusy();
+        if (closed) {
+            return;
+        }
+        try {
+            if (started) {
+                drain(EndDirective.END);
             }
-            finally {
-                if (!closed) {
-                    freeCStream(stream);
-                }
-                closed = true;
-                initialized = false;
-                target = null; // help GC with realizing the buffer can be released
-                releaseFastDict();
-                dict = null;
-            }
+        } finally {
+            closed = true;
+            target = null; // help GC with realizing the buffer can be released
+            ctx.close();
         }
     }
 }

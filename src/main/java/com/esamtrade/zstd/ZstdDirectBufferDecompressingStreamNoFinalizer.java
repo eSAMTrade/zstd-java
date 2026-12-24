@@ -1,65 +1,26 @@
 package com.esamtrade.zstd;
 
-import com.esamtrade.zstd.util.Native;
-
 import org.jetbrains.annotations.NotNull;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+/** Decompresses between direct buffers. It has no finalizer: if it is not closed, it leaks native memory. {@link ZstdDirectBufferDecompressingStream} has one. */
 public class ZstdDirectBufferDecompressingStreamNoFinalizer extends BaseZstdBufferDecompressingStreamNoFinalizer {
-    static {
-        Native.load();
-    }
 
     public ZstdDirectBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source) {
-        super(source);
-        if (!source.isDirect()) {
-            throw new IllegalArgumentException("Source buffer should be a direct buffer");
-        }
-        stream = Objects.requireCreated(createDStream(), "ZSTD_createDStream");
-        initDStream(stream);
+        super(source, true);
     }
 
-    @Override
-    public int read(@NotNull ByteBuffer target) throws IOException {
-        if (!target.isDirect()) {
-            throw new IllegalArgumentException("Target buffer should be a direct buffer");
-        }
-        return readInternal(target, true);
-    }
-
-    @Override
-    long createDStream() {
-        return createDStreamNative();
-    }
-
-    @Override
-    long freeDStream(long stream) {
-        return freeDStreamNative(stream);
-    }
-
-    @Override
-    long initDStream(long stream) {
-        return initDStreamNative(stream);
-    }
-
-    @Override
-    long decompressStream(long stream, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize) {
-        return decompressStreamNative(stream, dst, dstOffset, dstSize, src, srcOffset, srcSize);
+    /**
+     * @throws ZstdIOException if zstd does not accept one of the settings
+     * @throws IllegalStateException if a prepared dictionary is closed
+     */
+    public ZstdDirectBufferDecompressingStreamNoFinalizer(@NotNull ByteBuffer source, @NotNull ZstdDecompressOptions options) throws IOException {
+        super(source, options, true);
     }
 
     public static int recommendedTargetBufferSize() {
-        return (int) recommendedDOutSizeNative();
+        return ZstdConstants.DSTREAM_OUT_SIZE;
     }
-
-    private static native long createDStreamNative();
-
-    private static native long freeDStreamNative(long stream);
-
-    private native long initDStreamNative(long stream);
-
-    private native long decompressStreamNative(long stream, @NotNull ByteBuffer dst, int dstOffset, int dstSize, @NotNull ByteBuffer src, int srcOffset, int srcSize);
-
-    private static native long recommendedDOutSizeNative();
 }

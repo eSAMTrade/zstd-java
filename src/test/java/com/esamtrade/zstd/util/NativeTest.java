@@ -30,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class NativeTest {
 
     private static final boolean IS_WINDOWS = System.getProperty("os.name").startsWith("Win");
-    private static final String RESOURCE = resourceName();
+    private static final String RESOURCE = getResourceName();
     private static final URL LIBRARY = Native.class.getResource(RESOURCE);
 
     private Properties properties;
@@ -47,16 +47,10 @@ class NativeTest {
         System.setProperties(properties);
     }
 
-    /** Not a TempDir of JUnit: Windows cannot delete a library that is loaded, and it is until a GC finds its class loader. */
+    /** Not a TempDir of JUnit: Windows cannot delete a library that is loaded, so there it can stay in the temporary folder. */
     @AfterEach
-    void deleteFiles() throws InterruptedException {
-        boolean deleted = delete(dir.toFile());
-        for (int attempt = 0; !deleted && attempt < 10; attempt++) {
-            System.gc();
-            Thread.sleep(50);
-            deleted = delete(dir.toFile());
-        }
-        assertTrue(deleted || IS_WINDOWS, dir + " stays");
+    void deleteFiles() {
+        assertTrue(delete(dir.toFile()) || IS_WINDOWS, dir + " stays");
     }
 
     private static boolean delete(File file) {
@@ -68,8 +62,6 @@ class NativeTest {
         }
         return file.delete();
     }
-
-    // ---------------------------------------------------------------- loading
 
     @Test
     void theLibraryIsUnpackedInTheFolderAskedForAndDeleted() throws Throwable {
@@ -191,8 +183,6 @@ class NativeTest {
         }
     }
 
-    // ---------------------------------------------------------------- names
-
     @Test
     void theNameOfTheLibraryOnEveryPlatform() throws Exception {
         String[][] cases = {{"Linux", "amd64", "linux/amd64", "so"}, {"Windows 11", "amd64", "win/amd64", "dll"},
@@ -201,15 +191,15 @@ class NativeTest {
         for (String[] expected : cases) {
             System.setProperty("os.name", expected[0]);
             System.setProperty("os.arch", expected[1]);
-            assertEquals("/" + expected[2] + "/libzstd-java-" + ZstdVersion.VERSION + "." + expected[3], resourceName());
+            assertEquals("/" + expected[2] + "/libzstd-java-" + ZstdVersion.VERSION + "." + expected[3], getResourceName());
         }
         System.clearProperty("os.name");
-        assertTrue(resourceName().startsWith("//"));
+        assertTrue(getResourceName().startsWith("//"));
     }
 
-    private static String resourceName() {
+    private static String getResourceName() {
         try {
-            Method method = Native.class.getDeclaredMethod("resourceName");
+            Method method = Native.class.getDeclaredMethod("getResourceName");
             method.setAccessible(true);
             return (String) method.invoke(null);
         } catch (ReflectiveOperationException e) {
@@ -217,20 +207,35 @@ class NativeTest {
         }
     }
 
-    // ---------------------------------------------------------------- resources
-
     @Test
-    void aResourceThatCannotBeOpenedIsLikeAMissingOne() throws IOException {
+    void onlyAMissingResourceGivesNoStream() throws IOException {
         assertNull(Native.openStream(null));
-        assertNull(Native.openStream(new URL("test", null, 0, "/lib", new URLStreamHandler() {
+        URL broken = new URL("test", null, 0, "/lib", new URLStreamHandler() {
             @Override
             protected URLConnection openConnection(URL url) throws IOException {
                 throw new IOException("network down");
             }
-        })));
+        });
+        assertThrows(IOException.class, () -> Native.openStream(broken));
     }
 
-    // ---------------------------------------------------------------- settings read when Zstd is loaded
+    @Test
+    void aResourceThatCannotBeReadIsAnErrorWithItsCause() throws Exception {
+        URL broken = new URL("test", null, 0, "/lib", new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(URL url) throws IOException {
+                throw new IOException("network down");
+            }
+        });
+        try (Library library = new Library() {
+            @Override
+            public URL getResource(String name) {
+                return broken;
+            }
+        }) {
+            assertEquals("network down", assertThrows(UnsatisfiedLinkError.class, library::load).getCause().getMessage());
+        }
+    }
 
     @Test
     void theLargestSizeToDecompressIsConfigurable() throws Exception {

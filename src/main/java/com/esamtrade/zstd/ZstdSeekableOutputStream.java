@@ -5,6 +5,7 @@ import com.esamtrade.zstd.util.Native;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.EOFException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -15,21 +16,18 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.NonReadableChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
+import java.util.Objects;
 
 /**
- * Compresses data to the zstd seekable format: independent zstd frames, followed by a seek table
- * that is written on close, by Meta's implementation. Any zstd tool can decompress the result, and
- * {@link ZstdSeekableInputStream} reads it from any position.
+ * Compresses data to the zstd seekable format: independent zstd frames, followed by a seek table that is written on close, by Meta's implementation. Any zstd tool can decompress
+ * the result, and {@link ZstdSeekableInputStream} reads it from any position.
  * <p>
- * zstd compresses a frame in blocks, and writes every full block by itself. {@link #flush()} also
- * writes the block that is not full yet, {@link #sync()} also puts the file on the disk. What was
- * written survives a crash, without a seek table: see {@link #repair}.
+ * zstd compresses a frame in blocks, and writes every full block by itself. {@link #flush()} also writes the block that is not full yet, {@link #sync()} also puts the file on the
+ * disk. What was written survives a crash, without a seek table: see {@link #repair}.
  * <p>
- * It is both a stream and a channel that only appends: its position is the size of the data written
- * so far, and cannot be moved, because compressed data cannot be written over.
+ * It is both a stream and a channel that only appends: its position is the size of the data written so far, and cannot be moved, because compressed data cannot be written over.
  * <p>
- * After a failed write the stream accepts no more data, and close writes no seek table. Closing is
- * always required, to free native memory.
+ * After a failed write the stream accepts no more data, and close writes no seek table. Closing is always required, to free native memory.
  */
 public final class ZstdSeekableOutputStream extends OutputStream implements SeekableByteChannel {
 
@@ -51,7 +49,7 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     private final @Nullable WritableByteChannel channel;
     private final int frameSize;
     private final boolean checksum;
-    private final boolean endFramesOnFlush;
+    private final boolean waitForFlushToCloseFrame;
 
     private final @NotNull ZstdCompressCtx ctx;
     private long table;
@@ -66,135 +64,148 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     private boolean broken;
     private boolean closed;
 
-    /** Same, with the {@link Zstd#defaultCompressionLevel() default level} and frames of {@link #DEFAULT_FRAME_SIZE}. */
+    /** Uses the {@link Zstd#defaultCompressionLevel() default level} and frames of {@link #DEFAULT_FRAME_SIZE}. */
     public ZstdSeekableOutputStream(@NotNull OutputStream out) throws IOException {
         this(out, Zstd.defaultCompressionLevel());
     }
 
-    /** Same, with frames of {@link #DEFAULT_FRAME_SIZE}. */
+    /** Uses frames of {@link #DEFAULT_FRAME_SIZE}. */
     public ZstdSeekableOutputStream(@NotNull OutputStream out, int level) throws IOException {
         this(out, level, DEFAULT_FRAME_SIZE);
     }
 
-    /** Same, with blocks of {@link #MAX_BLOCK_SIZE}, without checksums, and with frames of exactly the frame size. */
+    /** Closes a frame at exactly the frame size: a record can be cut between two frames. */
     public ZstdSeekableOutputStream(@NotNull OutputStream out, int level, int frameSize) throws IOException {
-        this(out, level, frameSize, MAX_BLOCK_SIZE, false, false);
+        this(out, level, frameSize, false);
+    }
+
+    /** Uses blocks of {@link #MAX_BLOCK_SIZE}, and checksums. */
+    public ZstdSeekableOutputStream(@NotNull OutputStream out, int level, int frameSize, boolean waitForFlushToCloseFrame) throws IOException {
+        this(out, level, frameSize, MAX_BLOCK_SIZE, true, waitForFlushToCloseFrame);
     }
 
     /**
-     * Writes to a stream. If that is a {@link FileOutputStream}, its file must be empty and at position 0; {@link #sync()}
-     * works only for one.
+     * Writes to a stream. If that is a {@link FileOutputStream}, its file must be empty and at position 0; {@link #sync()} works only for one.
      *
-     * @param level     compression level, up to {@link Zstd#maxCompressionLevel()}; 0 is the default one, as in the C API
-     * @param frameSize data in a frame, before compression; 0 is {@link #MAX_FRAME_SIZE}, as in the C API.
-     *                  Smaller frames make seeks faster and compress less.
-     * @param blockSize the most data in a block, from {@link #MIN_BLOCK_SIZE} to {@link #MAX_BLOCK_SIZE}; 0 is the maximum,
-     *                  as in the C API. zstd may split a block further, where that compresses better.
-     * @param checksum  whether the seek table has a checksum of every frame, verified when a frame is read to its end
-     * @param endFramesOnFlush if true, a frame ends only at the first {@link #flush()} that finds at least a frame size of
-     *                  data in it, or at {@link #MAX_FRAME_SIZE}. A writer that flushes after whole records then never has
-     *                  a record cut between two frames. If false, frames have exactly the frame size.
+     * @param level compression level, from {@link Zstd#minCompressionLevel()} to {@link Zstd#maxCompressionLevel()}; 0 is the default one, as in the C API
+     * @param frameSize data in a frame, before compression; 0 is {@link #MAX_FRAME_SIZE}, as in the C API. Smaller frames make seeks faster and compress less.
+     * @param blockSize the most data in a block, from {@link #MIN_BLOCK_SIZE} to {@link #MAX_BLOCK_SIZE}; 0 is the maximum, as in the C API. zstd may split a block further, where
+     *                  that compresses better.
+     * @param checksum whether every frame has a checksum of its data, both in the seek table and at its own end. Both are verified when a frame is read to its end. The second one
+     *                 is there also if a crash leaves the file without a table, and every zstd tool verifies it.
+     * @param waitForFlushToCloseFrame if true, a frame is closed by the first {@link #flush()} that finds at least a frame size of data in it. A flush that finds less leaves it
+     *                                 open. So a writer that flushes only after whole records never has one cut between two frames, unless a frame reaches {@link #MAX_FRAME_SIZE},
+     *                                 which closes it at once. If false, a frame is closed at exactly the frame size, also in the middle of a record, whose rest is then in the
+     *                                 next frame.
      */
-    public ZstdSeekableOutputStream(@NotNull OutputStream out, int level, int frameSize, int blockSize,
-                                    boolean checksum, boolean endFramesOnFlush) throws IOException {
-        this(java.util.Objects.requireNonNull(out, "out"), null, level, frameSize, blockSize, checksum, endFramesOnFlush);
+    public ZstdSeekableOutputStream(@NotNull OutputStream out, int level, int frameSize, int blockSize, boolean checksum, boolean waitForFlushToCloseFrame) throws IOException {
+        this(Objects.requireNonNull(out, "out"), null, level, frameSize, blockSize, checksum, waitForFlushToCloseFrame);
     }
 
-    /** Same, with the {@link Zstd#defaultCompressionLevel() default level} and frames of {@link #DEFAULT_FRAME_SIZE}. */
+    /** Uses the {@link Zstd#defaultCompressionLevel() default level} and frames of {@link #DEFAULT_FRAME_SIZE}. */
     public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel) throws IOException {
         this(channel, Zstd.defaultCompressionLevel());
     }
 
-    /** Same, with frames of {@link #DEFAULT_FRAME_SIZE}. */
+    /** Uses frames of {@link #DEFAULT_FRAME_SIZE}. */
     public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel, int level) throws IOException {
         this(channel, level, DEFAULT_FRAME_SIZE);
     }
 
-    /** Same, with blocks of {@link #MAX_BLOCK_SIZE}, without checksums, and with frames of exactly the frame size. */
+    /** Closes a frame at exactly the frame size: a record can be cut between two frames. */
     public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel, int level, int frameSize) throws IOException {
-        this(channel, level, frameSize, MAX_BLOCK_SIZE, false, false);
+        this(channel, level, frameSize, false);
+    }
+
+    /** Uses blocks of {@link #MAX_BLOCK_SIZE}, and checksums. */
+    public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel, int level, int frameSize, boolean waitForFlushToCloseFrame) throws IOException {
+        this(channel, level, frameSize, MAX_BLOCK_SIZE, true, waitForFlushToCloseFrame);
     }
 
     /**
-     * Writes to a blocking channel, which must be empty and at position 0 if it has positions. {@link #sync()} works only
-     * for a {@link FileChannel}, and close also puts its file on the disk.
+     * Writes to a blocking channel, which must be empty and at position 0 if it has positions. {@link #sync()} works only for a {@link FileChannel}, and close also puts its file
+     * on the disk.
      *
-     * @param level     compression level, up to {@link Zstd#maxCompressionLevel()}; 0 is the default one, as in the C API
-     * @param frameSize data in a frame, before compression; 0 is {@link #MAX_FRAME_SIZE}, as in the C API.
-     *                  Smaller frames make seeks faster and compress less.
-     * @param blockSize the most data in a block, from {@link #MIN_BLOCK_SIZE} to {@link #MAX_BLOCK_SIZE}; 0 is the maximum,
-     *                  as in the C API. zstd may split a block further, where that compresses better.
-     * @param checksum  whether the seek table has a checksum of every frame, verified when a frame is read to its end
-     * @param endFramesOnFlush if true, a frame ends only at the first {@link #flush()} that finds at least a frame size of
-     *                  data in it, or at {@link #MAX_FRAME_SIZE}. A writer that flushes after whole records then never has
-     *                  a record cut between two frames. If false, frames have exactly the frame size.
+     * @param level compression level, from {@link Zstd#minCompressionLevel()} to {@link Zstd#maxCompressionLevel()}; 0 is the default one, as in the C API
+     * @param frameSize data in a frame, before compression; 0 is {@link #MAX_FRAME_SIZE}, as in the C API. Smaller frames make seeks faster and compress less.
+     * @param blockSize the most data in a block, from {@link #MIN_BLOCK_SIZE} to {@link #MAX_BLOCK_SIZE}; 0 is the maximum, as in the C API. zstd may split a block further, where
+     *                  that compresses better.
+     * @param checksum whether every frame has a checksum of its data, both in the seek table and at its own end. Both are verified when a frame is read to its end. The second one
+     *                 is there also if a crash leaves the file without a table, and every zstd tool verifies it.
+     * @param waitForFlushToCloseFrame if true, a frame is closed by the first {@link #flush()} that finds at least a frame size of data in it. A flush that finds less leaves it
+     *                                 open. So a writer that flushes only after whole records never has one cut between two frames, unless a frame reaches {@link #MAX_FRAME_SIZE},
+     *                                 which closes it at once. If false, a frame is closed at exactly the frame size, also in the middle of a record, whose rest is then in the
+     *                                 next frame.
      */
-    public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel, int level, int frameSize, int blockSize,
-                                    boolean checksum, boolean endFramesOnFlush) throws IOException {
-        this(null, java.util.Objects.requireNonNull(channel, "channel"), level, frameSize, blockSize, checksum, endFramesOnFlush);
+    public ZstdSeekableOutputStream(@NotNull WritableByteChannel channel, int level, int frameSize, int blockSize, boolean checksum, boolean waitForFlushToCloseFrame)
+            throws IOException {
+        this(null, Objects.requireNonNull(channel, "channel"), level, frameSize, blockSize, checksum, waitForFlushToCloseFrame);
     }
 
-    private ZstdSeekableOutputStream(@Nullable OutputStream stream, @Nullable WritableByteChannel channel,
-                                     int level, int frameSize, int blockSize,
-                                     boolean checksum, boolean endFramesOnFlush) throws IOException {
-        checkRange("Level", level, Zstd.minCompressionLevel(), Zstd.maxCompressionLevel());
-        checkRange("Frame size", frameSize, 0, MAX_FRAME_SIZE);
+    private ZstdSeekableOutputStream(@Nullable OutputStream stream, @Nullable WritableByteChannel channel, int level, int frameSize, int blockSize, boolean checksum,
+            boolean waitForFlushToCloseFrame) throws IOException {
+        int minLevel = Zstd.minCompressionLevel();
+        int maxLevel = Zstd.maxCompressionLevel();
+        requireInRange("Level", level, minLevel, maxLevel);
+        requireInRange("Frame size", frameSize, 0, MAX_FRAME_SIZE);
         if (blockSize != 0) {
-            checkRange("Block size", blockSize, MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
+            requireInRange("Block size", blockSize, MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
         }
         this.stream = stream;
         this.channel = channel;
         this.frameSize = frameSize == 0 ? MAX_FRAME_SIZE : frameSize;
         this.checksum = checksum;
-        this.endFramesOnFlush = endFramesOnFlush;
+        this.waitForFlushToCloseFrame = waitForFlushToCloseFrame;
         copy = new byte[channel == null ? out.capacity() : 0];
-        ctx = new ZstdCompressCtx();
-        boolean ready = false;
+        // As Meta's seekable compressor does, the size hint is the frame size: no window larger than a frame.
+        ZstdCompressOptions options = ZstdCompressOptions.builder().level(level).checksum(checksum).maxBlockSize(blockSize).srcSizeHint(this.frameSize).build();
+        ctx = ZstdIOException.convertFailure(() -> new ZstdCompressCtx(options));
         try {
-            checkEmpty(stream, channel);
+            requireEmptyOutput();
             table = createTable(checksum); // last of what can fail
-            ctx.setLevel(level);
-            configure(ctx.getNativePtr(), blockSize, this.frameSize);
-            ready = true;
-        } finally {
-            if (!ready) {
-                ctx.close();
-            }
+        } catch (Throwable e) {
+            ctx.close();
+            throw e;
         }
     }
 
     /** The seek table counts from the start of the file, and must be its end. */
-    private static void checkEmpty(@Nullable OutputStream stream, @Nullable WritableByteChannel channel) throws IOException {
-        long existing = 0;
+    private void requireEmptyOutput() throws IOException {
+        boolean isEmpty = true;
         if (channel instanceof SeekableByteChannel) {
-            existing = Math.max(((SeekableByteChannel) channel).size(), ((SeekableByteChannel) channel).position());
+            SeekableByteChannel file = (SeekableByteChannel) channel;
+            isEmpty = file.size() == 0 && file.position() == 0;
         } else if (stream instanceof FileOutputStream) {
             FileChannel file = ((FileOutputStream) stream).getChannel();
-            existing = file.size();
-            try {
-                existing = Math.max(existing, file.position());
-            } catch (IOException e) {
-                // A pipe has no position.
-            }
+            isEmpty = file.size() == 0 && isAtStart(file);
         }
-        if (existing != 0) {
+        if (!isEmpty) {
             throw new IllegalArgumentException("The output is not empty: a seekable file can be neither appended to nor written over");
         }
     }
 
-    private static void checkRange(String what, int value, int min, int max) {
+    private static boolean isAtStart(@NotNull FileChannel file) {
+        try {
+            return file.position() == 0;
+        } catch (IOException e) {
+            return true; // a pipe has no position
+        }
+    }
+
+    private static void requireInRange(@NotNull String name, int value, int min, int max) {
         if (value < min || value > max) {
-            throw new IllegalArgumentException(what + " " + value + " is outside of " + min + ".." + max);
+            throw new IllegalArgumentException(name + " " + value + " is outside of " + min + ".." + max);
         }
     }
 
     @Override
-    public synchronized void write(int b) throws IOException {
-        write(new byte[] {(byte) b}, 0, 1);
+    public void write(int b) throws IOException {
+        byte[] oneByte = {(byte) b};
+        write(oneByte, 0, 1);
     }
 
     @Override
-    public synchronized void write(byte @NotNull [] src, int offset, int length) throws IOException {
+    public void write(byte @NotNull [] src, int offset, int length) throws IOException {
         write(ByteBuffer.wrap(src, offset, length));
     }
 
@@ -203,15 +214,9 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     public synchronized int write(@NotNull ByteBuffer src) throws IOException {
         ensureUsable();
         int length = src.remaining();
-        int end = src.limit();
-        int frameLimit = endFramesOnFlush ? MAX_FRAME_SIZE : frameSize;
+        int frameLimit = waitForFlushToCloseFrame ? MAX_FRAME_SIZE : frameSize;
         while (src.hasRemaining()) {
-            int count = Math.min(Math.min(src.remaining(), in.capacity()), frameLimit - frameData);
-            in.clear();
-            src.limit(src.position() + count);
-            in.put(src);
-            src.limit(end);
-            in.flip();
+            int count = fillInput(src, frameLimit - frameData);
             if (checksum) {
                 hash(table, in, count);
             }
@@ -227,6 +232,20 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
         return length;
     }
 
+    /** Moves up to a block of the source to the in buffer. Returns how much it was. */
+    private int fillInput(@NotNull ByteBuffer src, int maxSize) {
+        int size = src.remaining();
+        int maxCount = Math.min(maxSize, MAX_BLOCK_SIZE);
+        int count = Math.min(size, maxCount);
+        int end = src.limit();
+        in.clear();
+        src.limit(src.position() + count);
+        in.put(src);
+        src.limit(end);
+        in.flip();
+        return count;
+    }
+
     /** Size of the data written so far, before compression. */
     @Override
     public synchronized long position() throws IOException {
@@ -236,7 +255,7 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
         return dataSize;
     }
 
-    /** Same as {@link #position()}. */
+    /** The same as {@link #position()}. */
     @Override
     public long size() throws IOException {
         return position();
@@ -248,7 +267,7 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
      * @throws UnsupportedOperationException for any other one: compressed data can only be appended
      */
     @Override
-    public synchronized @NotNull ZstdSeekableOutputStream position(long position) throws IOException {
+    public @NotNull ZstdSeekableOutputStream position(long position) throws IOException {
         if (position != position()) {
             throw new UnsupportedOperationException("Compressed data can only be appended");
         }
@@ -261,7 +280,7 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
      * @throws UnsupportedOperationException if there is: compressed data can only be appended
      */
     @Override
-    public synchronized @NotNull ZstdSeekableOutputStream truncate(long size) throws IOException {
+    public @NotNull ZstdSeekableOutputStream truncate(long size) throws IOException {
         if (size < 0) {
             throw new IllegalArgumentException("Negative size: " + size);
         }
@@ -283,17 +302,15 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     }
 
     /**
-     * Writes everything received so far, so that it can be read from the output. The frame goes on,
-     * but its current block ends, which costs some compression if there is little data between flushes.
-     * Writes nothing if there is no new data.
+     * Writes everything received so far, so that it can be read from the output. The frame goes on, but its current block ends, which costs some compression if there is little
+     * data between flushes. Writes nothing if there is no new data.
      */
     @Override
     public synchronized void flush() throws IOException {
         ensureUsable();
-        if (endFramesOnFlush && frameData >= frameSize) {
+        if (waitForFlushToCloseFrame && frameData >= frameSize) {
             finishFrame();
         } else if (frameData > 0) {
-            in.clear();
             in.limit(0);
             compress(EndDirective.FLUSH);
         }
@@ -331,7 +348,6 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
 
     private void finishFrame() throws IOException {
         if (frameData > 0) {
-            in.clear();
             in.limit(0);
             compress(EndDirective.END);
             logFrame();
@@ -343,32 +359,46 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
         return frameData;
     }
 
-    /** Ends the last frame, writes the seek table and closes the output. */
+    /** Ends the last frame, writes the seek table and closes the output, also if writing to it fails. */
     @Override
     public synchronized void close() throws IOException {
-        if (closed) {
+        if (!closed) {
+            closed = true; // first, in case the output closes this stream when it is closed or fails
+            Closeables.closeBoth(this::finishAndCloseOutput, this::free);
+        }
+    }
+
+    private void finishAndCloseOutput() throws IOException {
+        Closeables.closeBoth(this::finish, channel == null ? stream : channel);
+    }
+
+    private void finish() throws IOException {
+        if (broken) {
             return;
         }
-        closed = true; // first, in case the output closes this stream when it is closed or fails
-        try (OutputStream s = stream; WritableByteChannel c = channel) {
-            if (!broken) {
-                finishFrame();
-                long size;
-                do {
-                    out.clear();
-                    size = ZstdIOException.check(writeTable(table, out, out.capacity()));
-                    out.limit((int) size);
-                    emit(out);
-                } while (size > 0);
-                if (channel instanceof FileChannel) {
-                    ((FileChannel) channel).force(true);
-                }
-            }
-        } finally {
-            ctx.close();
-            freeTable(table);
-            table = 0;
+        finishFrame();
+        emitTable();
+        if (channel instanceof FileChannel) {
+            ((FileChannel) channel).force(true);
         }
+    }
+
+    private void emitTable() throws IOException {
+        int capacity = out.capacity();
+        int size;
+        do {
+            out.clear();
+            long result = writeTable(table, out, capacity);
+            size = (int) ZstdIOException.check(result);
+            out.limit(size);
+            emit(out);
+        } while (size > 0);
+    }
+
+    private void free() {
+        ctx.close();
+        freeTable(table);
+        table = 0;
     }
 
     private void ensureUsable() throws IOException {
@@ -381,20 +411,26 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     }
 
     /** Compresses the data of the in buffer. */
-    private void compress(EndDirective directive) throws IOException {
-        boolean done;
+    private void compress(@NotNull EndDirective directive) throws IOException {
+        boolean isDone;
         do {
-            out.clear();
-            try {
-                done = ctx.compressDirectByteBufferStream(out, in, directive);
-            } catch (ZstdException e) {
-                broken = true;
-                throw ioException(e, "");
-            }
-            out.flip();
+            isDone = fillOutput(directive);
             frameCompressed += out.remaining();
             emit(out);
-        } while (directive == EndDirective.CONTINUE ? in.hasRemaining() : !done);
+        } while (directive == EndDirective.CONTINUE ? in.hasRemaining() : !isDone);
+    }
+
+    /** Puts compressed data in the out buffer. Returns whether zstd has nothing left to write. */
+    private boolean fillOutput(@NotNull EndDirective directive) throws ZstdIOException {
+        out.clear();
+        try {
+            return ctx.compressDirectByteBufferStream(out, in, directive);
+        } catch (ZstdException e) {
+            broken = true;
+            throw new ZstdIOException("", e);
+        } finally {
+            out.flip();
+        }
     }
 
     private void logFrame() throws IOException {
@@ -402,18 +438,14 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
         if (frameCompressed > MAX_FRAME_COMPRESSED) { // only repair can bring one in: write ends frames before that
             throw new IOException("A frame has more than 4 GiB after compression");
         }
-        ZstdIOException.check(logFrame(table, (int) frameCompressed, frameData));
+        long result = logFrame(table, (int) frameCompressed, frameData);
+        ZstdIOException.check(result);
         broken = false;
         frameData = 0;
         frameCompressed = 0;
     }
 
-    /** The contexts give negative error codes, unlike the Zstd.err*() methods. */
-    private static ZstdIOException ioException(ZstdException e, String prefix) {
-        return new ZstdIOException(-e.getErrorCode(), prefix + e.getMessage());
-    }
-
-    private void emit(ByteBuffer data) throws IOException {
+    private void emit(@NotNull ByteBuffer data) throws IOException {
         broken = true; // unless it works
         if (channel != null) {
             while (data.hasRemaining()) {
@@ -429,30 +461,53 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
     }
 
     /** After every call to the outside: if that closed this stream, its native memory is gone. */
-    private void ensureNotFreed() throws IOException {
+    void ensureNotFreed() throws IOException {
         if (table == 0) {
             throw new AsynchronousCloseException();
         }
     }
 
-    // ---------------------------------------------------------------- repair
+    /** Repairs with {@link ZstdRepairMode#SKIP_DAMAGED}. */
+    public static @NotNull ZstdRepairResult repair(@NotNull SeekableByteChannel source, @NotNull ZstdSeekableOutputStream destination) throws IOException {
+        return repair(source, destination, ZstdRepairMode.SKIP_DAMAGED);
+    }
 
     /**
-     * Copies what can be read from zstd data that was cut, by a crash for example, and so has no valid
-     * seek table. Complete frames are copied as they are; what is readable of the first incomplete or
-     * corrupted one is compressed again. Nothing after that one is read.
-     * The source is read from its position 0, wherever it is now.
-     * Both the source and the destination stay open: closing the destination writes the seek table.
-     * If the source fails after a part of a frame was copied, the destination accepts no more data.
+     * Copies what can be read from zstd data that was cut, by a crash for example, or damaged, and so has no valid seek table or cannot be read to its end. Good frames are copied
+     * as they are, after their checksum is verified if they have one.
+     * <p>
+     * It only reads the source, from its position 0, wherever it is now. Both the source and the destination stay open: closing the destination writes the seek table. If the
+     * source fails after a part of a frame was copied, the destination accepts no more data.
      *
-     * @return the size of the recovered data, before compression
-     * @throws ZstdIOException if the source has data, but its first frame is not zstd or is corrupted from its start
+     * <p>
+     * If damage hides where the next frame starts, that is searched for. A source with a good seek table needs no search. Without one, if a header is damaged:
+     * <ul>
+     * <li>Good frames after it can fall in the same damaged range. After many damaged headers, they are found again only by a checksum, or where more than 128 KiB of frames
+     *     have no damaged header. Close to the end of the source they can even seem to be the data of a cut frame, and then no range is reported.</li>
+     * <li>In rare cases, a zstd frame that is a part of the data can be taken for one of the source, after the damaged range.</li>
+     * <li>The search ends after work of some hundred times the size of the source, and the rest is one damaged range. This takes a source made for it, or thousands of damaged
+     *     places in frames of a few bytes.</li>
+     * </ul>
+     * If bytes are missing or were added, or more was appended after a cut frame, one such place is enough: the good frames after it are found again only by a checksum, or if more
+     * than 128 KiB of them follow. Otherwise they are all in the damaged range, also if the source has a seek table.
+     * <p>
+     * If only the seek table is damaged, all the data is recovered. The table is then reported as one damaged range at the end of the source, as a cut frame, or not at all.
+     * <p>
+     * Data that is made to look like the end of a source, with a seek table that fits its position, can deceive this method: it then takes frames of that data for those of the
+     * source, also if nothing is damaged.
+     *
+     * @param mode what to do with damaged frames
+     * @return how much was recovered, and where the source is damaged. Look at it in every mode: damage is not an exception.
+     * @throws ZstdIOException if the source has data, but no frame of zstd
      */
-    public static long repair(@NotNull SeekableByteChannel source, @NotNull ZstdSeekableOutputStream destination) throws IOException {
+    public static @NotNull ZstdRepairResult repair(@NotNull SeekableByteChannel source, @NotNull ZstdSeekableOutputStream destination, @NotNull ZstdRepairMode mode)
+            throws IOException {
+        Objects.requireNonNull(mode, "mode");
         synchronized (destination) {
             destination.endFrame();
             try (ZstdDecompressCtx decompressor = new ZstdDecompressCtx()) {
-                return new Repair(source, destination, decompressor).run();
+                SeekableRepair repair = new SeekableRepair(source, destination, decompressor, mode);
+                return repair.run();
             } finally {
                 if (destination.table != 0) { // not closed by the source
                     resetHash(destination.table);
@@ -461,135 +516,44 @@ public final class ZstdSeekableOutputStream extends OutputStream implements Seek
         }
     }
 
-    private static final class Repair {
-        private final SeekableByteChannel source;
-        private final ZstdSeekableOutputStream to;
-        private final ZstdDecompressCtx decompressor;
-        private final ByteBuffer in = ByteBuffer.allocateDirect(MAX_BLOCK_SIZE);
-        private final ByteBuffer data = ByteBuffer.allocateDirect(MAX_BLOCK_SIZE);
+    /** For {@link SeekableRepair}: forgets the data given to {@link #hashFrameData}. */
+    void resetFrameHash() throws IOException {
+        ensureNotFreed();
+        resetHash(table);
+    }
 
-        // Of the last frame decoded:
-        private boolean complete;
-        private long compressedSize; // taken in without an error
-        private long dataSize;
-        private @Nullable ZstdException error;
+    /** For {@link SeekableRepair}: adds the data of a frame that will be copied to the checksum for the seek table. */
+    void hashFrameData(@NotNull ByteBuffer data) throws IOException {
+        ensureNotFreed();
+        int size = data.remaining();
+        hash(table, data, size);
+    }
 
-        Repair(SeekableByteChannel source, ZstdSeekableOutputStream to, ZstdDecompressCtx decompressor) {
-            this.source = source;
-            this.to = to;
-            this.decompressor = decompressor;
-        }
-
-        long run() throws IOException {
-            long recovered = 0;
-            long start = 0;
-            long end = source.size();
-            to.ensureNotFreed();
-            while (start < end) {
-                resetHash(to.table);
-                decode(start, Long.MAX_VALUE, false);
-                if (complete && dataSize <= MAX_FRAME_SIZE) {
-                    // No data: the seek table of the source, or an empty frame.
-                    if (dataSize > 0) {
-                        copyFrame(start);
-                    }
-                    recovered += dataSize;
-                    start += compressedSize;
-                    continue;
-                }
-                resetHash(to.table);
-                boolean last = !complete;
-                ZstdException cause = error;
-                decode(start, compressedSize, true);
-                recovered += dataSize;
-                start += compressedSize;
-                to.endFrame();
-                if (last) {
-                    if (cause != null && recovered == 0) {
-                        throw ioException(cause, "Nothing to recover: ");
-                    }
-                    break;
-                }
-            }
-            return recovered;
-        }
-
-        /**
-         * Decodes the frame at start, until its end, the end of the source or an error. The first pass
-         * only measures it. The second one also writes its data; it takes in what follows the known good
-         * bytes one by one, because zstd does not tell what it decoded in a call that fails.
-         */
-        private void decode(long start, long knownGood, boolean write) throws IOException {
-            decompressor.reset();
-            source.position(start);
-            to.ensureNotFreed();
-            complete = false;
-            compressedSize = 0;
-            dataSize = 0;
-            error = null;
+    /** For {@link SeekableRepair}: writes a frame as it is in the source. Its data was given to {@link #hashFrameData}. */
+    void copyFrame(@NotNull SeekableByteChannel source, long position, long compressedSize, int size) throws IOException {
+        source.position(position);
+        long left = compressedSize;
+        while (left > 0) {
             in.clear();
-            in.limit(0);
-            int loaded = 0;
-            boolean pending = false; // zstd may have more output than fitted
-            while (!complete) {
-                if (in.position() == loaded && !pending) {
-                    in.clear();
-                    loaded = source.read(in);
-                    to.ensureNotFreed();
-                    if (loaded <= 0) {
-                        return;
-                    }
-                    in.position(0);
-                }
-                int from = in.position();
-                long good = knownGood - compressedSize;
-                in.limit(good > 0 ? (int) Math.min(loaded, from + Math.min(good, loaded)) : Math.min(loaded, from + 1));
-                data.clear();
-                try {
-                    complete = decompressor.decompressDirectByteBufferStream(data, in);
-                } catch (ZstdException e) {
-                    error = e;
-                    return;
-                }
-                compressedSize += in.position() - from;
-                pending = !data.hasRemaining();
-                data.flip();
-                int size = data.remaining();
-                dataSize += size;
-                if (write) {
-                    to.write(data);
-                } else if (size > 0) {
-                    hash(to.table, data, size);
-                }
+            in.limit((int) Math.min(MAX_BLOCK_SIZE, left));
+            int read = source.read(in);
+            ensureNotFreed();
+            if (read <= 0) {
+                throw new EOFException("The source became shorter while it was read");
             }
+            in.flip();
+            emit(in);
+            broken = true; // until the frame is complete: nothing could be read after a part of it
+            left -= read;
         }
-
-        private void copyFrame(long start) throws IOException {
-            source.position(start);
-            to.ensureNotFreed();
-            for (long left = compressedSize; left > 0; ) {
-                in.clear();
-                in.limit((int) Math.min(in.capacity(), left));
-                int read = source.read(in);
-                to.ensureNotFreed();
-                if (read <= 0) {
-                    throw new IOException("The source became shorter while it was read");
-                }
-                in.flip();
-                to.emit(in);
-                to.broken = true; // until the frame is complete: nothing could be read after a part of it
-                left -= read;
-            }
-            to.dataSize += dataSize;
-            to.frameData = (int) dataSize;
-            to.frameCompressed = compressedSize;
-            to.logFrame();
-        }
+        dataSize += size;
+        frameData = size;
+        frameCompressed = compressedSize;
+        logFrame();
     }
 
     private static native long createTable(boolean checksum);
     private static native void freeTable(long table);
-    private static native void configure(long ctx, int blockSize, int frameSize);
     private static native void hash(long table, @NotNull ByteBuffer data, int size);
     private static native void resetHash(long table);
     private static native long logFrame(long table, int compressedSize, int dataSize);

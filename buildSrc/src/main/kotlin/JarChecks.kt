@@ -14,7 +14,8 @@ import java.util.zip.ZipFile
  * classes resolves to the JNI copies and passes every test:
  *   1. META-INF/versions/<release> is not empty
  *   2. a JDK of that release loads those classes, not the ones at the jar root
- *   3. their public API matches the one of the jar-root copies
+ *   3. none of them is public, and they have the same methods for the rest of the package as the jar-root copies:
+ *      each public class exists once
  */
 fun verifyMultiRelease(jar: File, release: Int, logger: Logger) {
     val prefix = "META-INF/versions/$release/"
@@ -28,14 +29,14 @@ fun verifyMultiRelease(jar: File, release: Int, logger: Logger) {
     fun javapLines(forRelease: String, fqcn: String): List<String> {
         val buffer = StringWriter()
         val writer = PrintWriter(buffer)
-        val rc = javap.run(writer, writer, "-public", "--multi-release", forRelease, "-cp", jar.absolutePath, fqcn)
+        val rc = javap.run(writer, writer, "-package", "--multi-release", forRelease, "-cp", jar.absolutePath, fqcn)
         writer.flush()
         if (rc != 0) throw GradleException("javap failed on $fqcn at release $forRelease:\n$buffer")
         return buffer.toString().lines().map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("Compiled from") }
+            .filter { it.isNotEmpty() && !it.startsWith("Compiled from") && it != "static {};" }
     }
 
-    // Dropping `native` is what the FFM port does, and is not a binary-compatibility change.
+    // That a method is not native is the difference that the FFM classes are for.
     fun api(forRelease: String, fqcn: String) =
         javapLines(forRelease, fqcn).map { it.replace("native ", "") }.sorted()
 
@@ -61,18 +62,17 @@ fun verifyMultiRelease(jar: File, release: Int, logger: Logger) {
             val diff = (base - ffm.toSet()).map { "  base only: $it" } +
                 (ffm - base.toSet()).map { "  java$release only: $it" }
             if (diff.isEmpty()) null
-            else "${fqcnOf(name)} public API differs:\n" + diff.joinToString("\n")
+            else "${fqcnOf(name)} differs for the package:\n" + diff.joinToString("\n")
         }
-        // Versioned-only helpers must not be public, or JDK 22+ would see a type no other runtime has.
-        val leaked = additions.map(::fqcnOf)
+        val leaked = versioned.map(::fqcnOf)
             .filter { javapLines("$release", it).firstOrNull()?.startsWith("public ") == true }
-            .map { "$it exists only in the JDK $release tree and is public" }
+            .map { "$it has a variant for JDK $release and is public" }
 
         val problems = drift + leaked
         if (problems.isNotEmpty()) throw GradleException("${jar.name}:\n" + problems.joinToString("\n\n"))
 
-        logger.lifecycle("Multi-Release check: ${jar.name} - ${overrides.size} class(es) match the base " +
-            "public API, ${additions.size} package-private helper(s)")
+        logger.lifecycle("Multi-Release check: ${jar.name} - ${overrides.size} package-private class(es) match " +
+            "their base variants, ${additions.size} more only for JDK $release")
     }
 }
 

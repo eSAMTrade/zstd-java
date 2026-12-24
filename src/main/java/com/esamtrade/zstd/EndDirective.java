@@ -1,6 +1,7 @@
 package com.esamtrade.zstd;
 
-/** Enum that expresses desired flushing for a streaming compression call.
+/**
+ * What a streaming compression call has to write before it returns.
  *
  * @see ZstdCompressCtx#compressByteBufferStream
  * @see ZstdCompressCtx#compressDirectByteBufferStream
@@ -11,11 +12,12 @@ public enum EndDirective {
     END(2);
 
     private final int value;
-    private EndDirective(int value) {
+
+    EndDirective(int value) {
         this.value = value;
     }
 
-    int value() {
+    int getValue() {
         return value;
     }
 }

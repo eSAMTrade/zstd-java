@@ -1,470 +1,158 @@
 package com.esamtrade.zstd;
 
-import com.esamtrade.zstd.util.Native;
-
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
 
-/**
- * OutputStream filter that compresses the data using Zstd compression.
- *
- */
-
+/** OutputStream filter that compresses the data. It has no finalizer: if it is not closed, it leaks native memory. {@link ZstdOutputStream} has one. */
 public class ZstdOutputStreamNoFinalizer extends FilterOutputStream {
 
-    static {
-        Native.load();
+    private final @NotNull ZstdCompressCtx ctx;
+    private final boolean closeFrameOnFlush;
+    /** What zstd has compressed, on its way to the wrapped stream. */
+    private final @NotNull PooledArray compressed;
+    private boolean isClosed;
+    private boolean isFrameOpen;
+    private boolean hasFrames;
+
+    public static long recommendedCOutSize() {
+        return ZstdConstants.CSTREAM_OUT_SIZE;
     }
 
-    /* Opaque pointer to Zstd context object */
-    private final long stream;
-    // Source and Destination positions
-    private long srcPos = 0;
-    private long dstPos = 0;
-    private final @NotNull BufferPool bufferPool;
-    private final @NotNull ByteBuffer dstByteBuffer;
-    private final byte @NotNull [] dst;
-    private final int dstOffset;
-    private final int dstCapacity;
-    private boolean isClosed = false;
-    private boolean closeFrameOnFlush = false;
-    private boolean frameClosed = true;
-    private boolean frameStarted = false;
-    // keep the active dict from GC
-    private @Nullable ZstdDictCompress active_dict;
-
-    /* JNI methods */
-    public static native long recommendedCOutSize();
-    private static native long createCStream();
-    private static native long  freeCStream(long ctx);
-    private native long resetCStream(long ctx);
-    private native long compressStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size, byte @NotNull [] src, int src_size);
-    private native long flushStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size);
-    private native long endStream(long ctx, byte @NotNull [] dst, int dst_offset, int dst_size);
-
-
-    /**
-     * create a new compressing OutputStream
-     * @param outStream the stream to wrap
-     * @param level the compression level
-     */
-    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, int level) throws IOException {
-        this(outStream, NoPool.INSTANCE);
-        Zstd.setCompressionLevel(this.stream, level);
-    }
-
-    /**
-     * create a new compressing OutputStream
-     * @param outStream the stream to wrap
-     */
     public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream) throws IOException {
         this(outStream, NoPool.INSTANCE);
     }
 
-    /**
-     * create a new compressing OutputStream
-     * @param outStream the stream to wrap
-     * @param bufferPool the pool to fetch and return buffers
-     */
-    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull BufferPool bufferPool, int level) throws IOException {
-        this(outStream, bufferPool);
-        Zstd.setCompressionLevel(this.stream, level);
+    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, int level) throws IOException {
+        this(outStream, NoPool.INSTANCE, level);
     }
 
-    /**
-     * create a new compressing OutputStream
-     * @param outStream the stream to wrap
-     * @param bufferPool the pool to fetch and return buffers
-     */
     public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull BufferPool bufferPool) throws IOException {
+        this(outStream, ZstdCompressOptions.getDefaults(), false, bufferPool);
+    }
+
+    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull BufferPool bufferPool, int level) throws IOException {
+        this(outStream, ZstdCompressOptions.builder().level(level).build(), false, bufferPool);
+    }
+
+    /** The frame goes on after a flush, and buffers are not recycled. */
+    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull ZstdCompressOptions options) throws IOException {
+        this(outStream, options, false);
+    }
+
+    /** Buffers are not recycled. See the constructor with all the arguments. */
+    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull ZstdCompressOptions options, boolean closeFrameOnFlush) throws IOException {
+        this(outStream, options, closeFrameOnFlush, NoPool.INSTANCE);
+    }
+
+    /**
+     * @param outStream the stream to wrap
+     * @param options the settings of the compression
+     * @param closeFrameOnFlush whether {@link #flush} ends the frame. What was written until then can be read in full even if the process crashes before it closes the stream, but
+     *                          it compresses less.
+     * @param bufferPool where the stream takes its buffer from, and returns it when it is closed
+     * @throws ZstdIOException if zstd does not accept one of the settings
+     * @throws IllegalStateException if the prepared dictionary is closed
+     */
+    public ZstdOutputStreamNoFinalizer(@NotNull OutputStream outStream, @NotNull ZstdCompressOptions options, boolean closeFrameOnFlush, @NotNull BufferPool bufferPool)
+            throws IOException {
         super(outStream);
-        this.bufferPool = bufferPool;
-        this.dstByteBuffer = Zstd.getArrayBackedBuffer(bufferPool, (int) recommendedCOutSize());
-        // create compression context, after what can fail
-        this.stream = Objects.requireCreated(createCStream(), "ZSTD_createCStream");
-        this.dst = dstByteBuffer.array();
-        this.dstOffset = dstByteBuffer.arrayOffset() + dstByteBuffer.position();
-        this.dstCapacity = dstByteBuffer.remaining();
+        this.closeFrameOnFlush = closeFrameOnFlush;
+        this.compressed = PooledArray.take(bufferPool, ZstdConstants.CSTREAM_OUT_SIZE);
+        try {
+            this.ctx = ZstdIOException.convertFailure(() -> new ZstdCompressCtx(options));
+        } catch (Throwable e) {
+            compressed.release();
+            throw e;
+        }
     }
 
-    /**
-     * Enable checksums for the compressed stream.
-     *
-     * Default: false
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setChecksum(boolean useChecksums) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionChecksums(stream, useChecksums));
-        return this;
-    }
-
-    /**
-     * Set the compression level.
-     *
-     * Default: {@link Zstd#defaultCompressionLevel()}
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setLevel(int level) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionLevel(stream, level));
-        return this;
-    }
-
-    /**
-     * Enable Long Distance Matching and set the Window size Log.
-     *
-     * Values for windowLog outside the range 10-27 will disable and reset LDM
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setLong(int windowLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionLong(stream, windowLog));
-        return this;
-    }
-
-    /**
-     * Enable use of worker threads for parallel compression.
-     *
-     * Default: no worker threads.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setWorkers(int n) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionWorkers(stream, n));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the amount of data reloaded from the
-     * previous job.
-     * 
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setOverlapLog(int overlapLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionOverlapLog(stream, overlapLog));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the size of each compression job. Only applies when multi
-     * threaded compression is enabled. 
-     *
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setJobSize(int jobSize) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionJobSize(stream, jobSize));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the target match length.
-     *
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setTargetLength(int targetLength) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionTargetLength(stream, targetLength));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the minimum match length. 
-     *
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setMinMatch(int minMatch) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionMinMatch(stream, minMatch));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the maximum number of searches in a hash chain or a binary
-     * tree using logarithmic scale. 
-     * 
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setSearchLog(int searchLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionSearchLog(stream, searchLog));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the maximum number of bits for the secondary search
-     * structure.
-     * 
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setChainLog(int chainLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionChainLog(stream, chainLog));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the maximum number of bits for a hash table. 
-     *
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setHashLog(int hashLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionHashLog(stream, hashLog));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the maximum number of bits for a match distance.
-     *
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setWindowLog(int windowLog) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionWindowLog(stream, windowLog));
-        return this;
-    }
-
-    /**
-     * Advanced Compression Option: Set the strategy used by a match finder.
-     * 
-     * See https://facebook.github.io/zstd/zstd_manual.html#Chapter5 for more information.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setStrategy(int strategy) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.setCompressionStrategy(stream, strategy));
-        return this;
-    }
-
-    /**
-     * Enable closing the frame on flush.
-     *
-     * This will guarantee that it can be ready fully if the process crashes
-     * before closing the stream. On the downside it will negatively affect
-     * the compression ratio.
-     *
-     * Default: false.
-     */
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setCloseFrameOnFlush(boolean closeOnFlush) {
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        this.closeFrameOnFlush = closeOnFlush;
-        return this;
-    }
-
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setDict(byte @NotNull [] dict) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        ZstdIOException.check(Zstd.loadDictCompress(stream, dict, dict.length));
-        if (active_dict != null) {
-            active_dict.releaseSharedLock();
-            active_dict = null;
-        }
-        return this;
-    }
-
-    public synchronized @NotNull ZstdOutputStreamNoFinalizer setDict(@NotNull ZstdDictCompress dict) throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            throw new IllegalStateException("Change of parameter on initialized stream");
-        }
-        if (dict != null) {
-            dict.acquireSharedLock();
-        }
-        int size = Zstd.loadFastDictCompress(stream, dict);
-        // Of the two dicts only one is used from now on. A reference to it keeps it from being garbage collected.
-        ZstdDictCompress unused = dict;
-        if (!Zstd.isError(size)) {
-            unused = active_dict;
-            active_dict = dict;
-        }
-        if (unused != null) {
-            unused.releaseSharedLock();
-        }
-        ZstdIOException.check(size);
-        return this;
-    }
-
+    @Override
     public synchronized void write(byte @NotNull [] src, int offset, int len) throws IOException {
-        if (offset < 0 || len < 0 || len > src.length - offset) {
-           throw new IndexOutOfBoundsException("Requested length " + len
-                      + " from offset " + offset + " in buffer of size " + src.length);
-        }
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (frameClosed) {
-            long size = resetCStream(this.stream);
-            ZstdIOException.check(size);
-            frameClosed = false;
-            frameStarted = true;
-        }
-        int srcSize = offset + len;
-        srcPos = offset;
-        while (srcPos < srcSize && !isClosed) {
-            long size = compressStream(stream, dst, dstOffset, dstCapacity, src, srcSize);
-            ZstdIOException.check(size);
-            if (dstPos > 0) {
-                out.write(dst, dstOffset, (int) dstPos);
-            }
+        Checks.requireRange(offset, len, src.length);
+        ensureOpen();
+        isFrameOpen = true;
+        hasFrames = true;
+        int end = offset + len;
+        int position = offset;
+        while (position < end && !isClosed) { // writing to the wrapped stream can close this one
+            position += compress(src, position, end - position);
         }
     }
 
+    /** Returns how much of the source it took. */
+    private int compress(byte @NotNull [] src, int offset, int size) throws IOException {
+        long result = ctx.compressArrayStream(compressed.array, compressed.offset, compressed.size, src, offset, size, EndDirective.CONTINUE);
+        StreamResult.check(result);
+        int produced = StreamResult.getProduced(result);
+        if (produced > 0) {
+            out.write(compressed.array, compressed.offset, produced);
+        }
+        return StreamResult.getConsumed(result);
+    }
+
+    private void ensureOpen() throws IOException {
+        ctx.ensureNotBusy();
+        if (isClosed) {
+            throw new IOException("StreamClosed");
+        }
+    }
+
+    /** Writes all that zstd still has: with {@link EndDirective#END} up to the end of the frame. */
+    private void drain(@NotNull EndDirective endOp) throws IOException {
+        long result;
+        do {
+            result = ctx.compressArrayStream(compressed.array, compressed.offset, compressed.size, null, 0, 0, endOp);
+            StreamResult.check(result);
+            int produced = StreamResult.getProduced(result);
+            out.write(compressed.array, compressed.offset, produced);
+        } while (!StreamResult.isComplete(result) && !isClosed);
+    }
+
+    @Override
     public void write(int i) throws IOException {
-        byte[] oneByte = new byte[1];
-        oneByte[0] = (byte) i;
+        byte[] oneByte = {(byte) i};
         write(oneByte, 0, 1);
     }
 
-    /**
-     * Flushes the output
-     */
+    /** Writes everything received so far, so that it can be read from the output, and flushes the wrapped stream. */
+    @Override
     public synchronized void flush() throws IOException {
-        if (isClosed) {
-            throw new IOException("StreamClosed");
-        }
-        if (!frameClosed) {
-            if (closeFrameOnFlush) {
-                // compress the remaining output and close the frame
-                long size;
-                do {
-                    size = endStream(stream, dst, dstOffset, dstCapacity);
-                    ZstdIOException.check(size);
-                    out.write(dst, dstOffset, (int) dstPos);
-                } while (size > 0 && !isClosed);
-                frameClosed = true;
-            } else {
-                // compress the remaining input
-                long size;
-                do {
-                    size = flushStream(stream, dst, dstOffset, dstCapacity);
-                    ZstdIOException.check(size);
-                    out.write(dst, dstOffset, (int) dstPos);
-                } while (size > 0 && !isClosed);
-            }
+        ensureOpen();
+        if (isFrameOpen) {
+            drain(closeFrameOnFlush ? EndDirective.END : EndDirective.FLUSH);
+            isFrameOpen = !closeFrameOnFlush;
         }
         out.flush(); // also when there is nothing to compress: it can have data of its own
     }
 
-
+    /** Ends the frame and closes the wrapped stream too, also if writing to it fails. */
+    @Override
     public synchronized void close() throws IOException {
-        close(true);
+        ctx.ensureNotBusy();
+        if (!isClosed) {
+            Closeables.closeBoth(this::finish, out);
+        }
     }
 
     public synchronized void closeWithoutClosingParentStream() throws IOException {
-        close(false);
+        ctx.ensureNotBusy();
+        if (!isClosed) {
+            finish();
+        }
     }
 
-
-    private void close(boolean closeParentStream) throws IOException {
-        if (isClosed) {
-            return;
-        }
-        // The parent is closed also when writing to it fails, but before the finally below, as always.
-        try (OutputStream parent = closeParentStream ? out : null) {
-            long size;
-            // Closing the stream withouth before writing anything
-            // should still produce valid zstd frame. So reset the
-            // stream to start a frame if no frame was ever started.
-            if (!frameStarted) {
-                size = resetCStream(this.stream);
-                ZstdIOException.check(size);
-                frameClosed = false;
-            }
-            // compress the remaining input and close the frame
-            if (!frameClosed) {
-                do {
-                    size = endStream(stream, dst, dstOffset, dstCapacity);
-                    ZstdIOException.check(size);
-                    out.write(dst, dstOffset, (int) dstPos);
-                } while (size > 0 && !isClosed);
+    private void finish() throws IOException {
+        try {
+            if (isFrameOpen || !hasFrames) { // without any data the output is still a valid frame
+                drain(EndDirective.END);
             }
         } finally {
-            if (!isClosed) {
-                // release the resources even if underlying stream throw an exception
+            if (!isClosed) { // by the wrapped stream
                 isClosed = true;
-                // First of all: it waits for the workers of a frame that did not end, and they use the dictionary.
-                freeCStream(stream);
-                if (active_dict != null) {
-                    active_dict.releaseSharedLock();
-                    active_dict = null;
-                }
-                bufferPool.release(dstByteBuffer);
+                Closeables.closeBoth(ctx, compressed::release);
             }
         }
     }

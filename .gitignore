@@ -15,3 +15,8 @@ replay_pid*
 
 # Signing key and passphrase for local publishing
 .publish-secrets/
+/.github/skills/
+/.opencode/
+/.codex/
+/.agents/
+/.claude/

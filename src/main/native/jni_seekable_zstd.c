@@ -13,8 +13,7 @@ static jlong out_of_memory(JNIEnv *env) {
     return 0;
 }
 
-/* ---------------------------------------------------------------- writer: the seek table */
-
+/* What the writer has for the seek table. */
 typedef struct {
     ZSTD_frameLog *log;
     int checksum;
@@ -41,15 +40,6 @@ JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdSeekableOutputStream_freeTabl
   (JNIEnv *env, jclass cls, jlong ptr) {
     ZSTD_seekable_freeFrameLog(WRITER(ptr)->log);
     free(WRITER(ptr));
-}
-
-/* The arguments are in range, so nothing here fails. */
-JNIEXPORT void JNICALL Java_com_esamtrade_zstd_ZstdSeekableOutputStream_configure
-  (JNIEnv *env, jclass cls, jlong cctx, jint blockSize, jint frameSize) {
-    ZSTD_CCtx *ctx = (ZSTD_CCtx *)(intptr_t) cctx;
-    ZSTD_CCtx_setParameter(ctx, ZSTD_c_maxBlockSize, blockSize);
-    /* As Meta's seekable compressor does: no window larger than a frame. */
-    ZSTD_CCtx_setParameter(ctx, ZSTD_c_srcSizeHint, frameSize);
 }
 
 /* Adds data of the open frame to its checksum. */
@@ -82,8 +72,6 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableOutputStream_writeTa
     result = ZSTD_seekable_writeSeekTable(WRITER(ptr)->log, &out);
     return (jlong)(ZSTD_isError(result) ? result : out.pos);
 }
-
-/* ---------------------------------------------------------------- reader */
 
 typedef struct {
     ZSTD_seekable *seekable;
@@ -163,7 +151,7 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_loadTabl
 }
 
 /* Where the last frame ends, according to the seek table. */
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_compressedSize
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_readCompressedSize
   (JNIEnv *env, jclass cls, jlong ptr) {
     const ZSTD_seekTable *table = &READER(ptr)->seekable->seekTable;
     return (jlong) table->entries[table->tableLen].cOffset;
@@ -249,22 +237,22 @@ JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_decompre
     return (jlong) result;
 }
 
-JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_frameCount
+JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_readFrameCount
   (JNIEnv *env, jclass cls, jlong ptr) {
     return (jint) ZSTD_seekable_getNumFrames(READER(ptr)->seekable);
 }
 
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_frameStart
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_readFrameStart
   (JNIEnv *env, jclass cls, jlong ptr, jint frame) {
     return (jlong) ZSTD_seekable_getFrameDecompressedOffset(READER(ptr)->seekable, (unsigned) frame);
 }
 
-JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_frameDataSize
+JNIEXPORT jlong JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_readFrameDataSize
   (JNIEnv *env, jclass cls, jlong ptr, jint frame) {
     return (jlong) ZSTD_seekable_getFrameDecompressedSize(READER(ptr)->seekable, (unsigned) frame);
 }
 
-JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_frameAt
+JNIEXPORT jint JNICALL Java_com_esamtrade_zstd_ZstdSeekableInputStream_findFrameAt
   (JNIEnv *env, jclass cls, jlong ptr, jlong offset) {
     return (jint) ZSTD_seekable_offsetToFrameIndex(READER(ptr)->seekable, (unsigned long long) offset);
 }
