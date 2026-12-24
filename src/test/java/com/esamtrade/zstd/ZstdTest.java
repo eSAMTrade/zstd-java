@@ -380,24 +380,39 @@ class ZstdTest {
         });
     }
 
-    /** The same for calls that only read an array, but a large one. */
+    /** The same for calls that only read an array, but a large one. Each test keeps only one: the heap of a test process is 512 MiB. */
     @Test
     @Timeout(120)
-    void otherThreadsRunDuringLongReadsOfAnArray() throws Exception {
-        byte[] blocks = Arrays.copyOf(FRAME_START, 150_000_000); // empty ones, of 3 bytes, and none is the last
+    void otherThreadsRunDuringALongSearchForTheEndOfAFrame() throws Exception {
+        byte[] blocks = manyEmptyBlocks();
         Zstd.compress(SHORT_JSON);
         assertOthersRun(() -> assertThrows(ZstdException.class, () -> Zstd.findFrameCompressedSize(blocks)));
-        ZstdCompressOptions compressing = ZstdCompressOptions.builder().dict(blocks, ZstdDictContentType.RAW_CONTENT).build();
-        ZstdDecompressOptions decompressing = ZstdDecompressOptions.builder().dict(blocks, ZstdDictContentType.RAW_CONTENT).build();
-        assertOthersRun(() -> new ZstdCompressCtx(compressing).close());
-        assertOthersRun(() -> new ZstdDecompressCtx(decompressing).close());
+    }
+
+    @Test
+    @Timeout(120)
+    void otherThreadsRunWhileALargeDictionaryIsLoadedForCompression() throws Exception {
+        ZstdCompressOptions options = ZstdCompressOptions.builder().dict(manyEmptyBlocks(), ZstdDictContentType.RAW_CONTENT).build();
+        assertOthersRun(() -> new ZstdCompressCtx(options).close());
+    }
+
+    @Test
+    @Timeout(120)
+    void otherThreadsRunWhileALargeDictionaryIsLoadedForDecompression() throws Exception {
+        ZstdDecompressOptions options = ZstdDecompressOptions.builder().dict(manyEmptyBlocks(), ZstdDictContentType.RAW_CONTENT).build();
+        assertOthersRun(() -> new ZstdDecompressCtx(options).close());
         assertOthersRun(() -> {
             try {
-                new ZstdInputStream(new ByteArrayInputStream(SHORT_JSON), decompressing).close();
+                new ZstdInputStream(new ByteArrayInputStream(SHORT_JSON), options).close();
             } catch (IOException e) {
                 throw new AssertionError(e);
             }
         });
+    }
+
+    /** The start of a frame of 150 MB: its blocks are empty, of 3 bytes, and none is the last. */
+    private static byte[] manyEmptyBlocks() {
+        return Arrays.copyOf(FRAME_START, 150_000_000);
     }
 
     /**
